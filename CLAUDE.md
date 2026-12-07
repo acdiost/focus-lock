@@ -23,18 +23,18 @@ Focus Lock is a Tauri desktop app: a Pomodoro timer that locks all displays duri
 
 **Frontend** (`src/`) — plain JS (ES modules), no framework, no TypeScript:
 - `index.html` — single page with two views: main timer UI and break lock screen
-- `app.js` — all client logic; calls Rust via `window.__TAURI__.core.invoke()` and subscribes to `pomodoro://state` events via `window.__TAURI__.event.listen()`
+- `app.js` calls Rust via `window.__TAURI__.core.invoke()` and listens for `pomodoro://state` and `system-mute://changed` events.
 
-**Backend** (`src-tauri/src/main.rs`) — all Rust logic in a single file (~1100 lines):
+**Backend** (`src-tauri/src/main.rs`) contains the Rust application logic and unit tests.
 - `PersistentState` — serialized to JSON in the OS app config dir; holds settings, tasks, quote cache, completed cycle count; auto-resets daily state when the date changes
 - `RuntimeState` — in-memory; holds current phase (`Idle`/`Focus`/`Break`), remaining seconds, pause flag, and current quote
 - Background timer thread ticks every second, transitions phases, and emits `pomodoro://state` events to the frontend
-- Break lock is implemented by creating a borderless full-screen `WebviewWindowBuilder` for each monitor at break start and destroying them at break end
-- System tray built with `TrayIconBuilder::with_id("main-tray")` and `tauri::menu::Menu`; menu is rebuilt on every state change via `app.tray_by_id("main-tray")`
+- Break lock shows a borderless overlay per display. macOS hosts the WebViews in native panels. Windows hides and reuses healthy overlays between rounds.
+- `TrayIconBuilder::with_id("main-tray")` builds the tray. The menu updates as state changes. Quit requests Tauri shutdown, and `RunEvent::Exit` cleans up the lock overlays.
 
 **Tauri commands exposed to the frontend:**
-`get_snapshot`, `start_pomodoro`, `pause_pomodoro`, `resume_pomodoro`, `cancel_pomodoro`, `set_today_tasks`, `set_task_status`, `get_settings`, `save_settings`, `exit_break_lock`
+`get_snapshot`, `lock_window_ready`, `start_pomodoro`, `pause_pomodoro`, `resume_pomodoro`, `cancel_pomodoro`, `set_today_tasks`, `set_task_status`, `get_settings`, `save_settings`, `set_language`, `exit_break_lock`, `get_system_mute`, `set_system_mute`
 
-**Quotes:** Fetched from `hitokoto.cn` with a 24-hour cache in `PersistentState`; a hardcoded local fallback list is used when offline (`main.rs` line ~215).
+**Quotes** come from `hitokoto.cn` with a 24-hour cache in `PersistentState` and built-in fallback text.
 
-**Tauri config** (`src-tauri/tauri.conf.json`): Tauri v2 format — no `allowlist`, permissions are defined in `src-tauri/capabilities/default.json` (`core:default` + `shell:allow-open`), no CSP, main window is 1180×820. Tray icon feature is enabled via `Cargo.toml` (`tray-icon`, `image-png`), no CLI feature flags needed.
+**Tauri config** (`src-tauri/tauri.conf.json`) sets the main window and its minimum size to 370×600. `src-tauri/capabilities/default.json` grants `core:default` and `shell:allow-open`. The CSP is disabled. `Cargo.toml` enables the `tray-icon` and `image-png` features.

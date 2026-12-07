@@ -41,7 +41,9 @@ body {
 
 button {
   font: inherit;
-  border: none;
+  background: var(--surface);
+  color: var(--text-2);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 0.58rem 1.1rem;
   cursor: pointer;
@@ -69,6 +71,7 @@ button:not(:disabled):active {
 button.primary {
   background: var(--accent);
   color: #fff;
+  border: none;
   box-shadow: 0 1px 5px rgba(247, 103, 7, 0.28);
 }
 
@@ -82,12 +85,6 @@ button.danger {
   background: var(--red-bg);
   color: var(--red);
   border: 1px solid #f5c0c0;
-}
-
-button:not(.primary):not(.secondary):not(.danger) {
-  background: var(--surface);
-  color: var(--text-2);
-  border: 1px solid var(--border);
 }
 
 /* ── Inputs ────────────────────────────────────────── */
@@ -128,6 +125,17 @@ input[type="checkbox"] {
   min-height: 100vh;
   margin: 0 auto;
   padding: 12px;
+}
+
+.startup-warning {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--red);
+  border-radius: var(--radius);
+  background: var(--red-bg);
+  color: var(--text);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
 }
 
 /* ── App Header ────────────────────────────────────── */
@@ -242,6 +250,13 @@ input[type="checkbox"] {
   margin-top: 2px;
 }
 
+.settings-error {
+  margin-top: 8px;
+  color: var(--red);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
 #about-dialog::backdrop {
   background: rgba(0, 0, 0, 0.18);
 }
@@ -349,6 +364,7 @@ input[type="checkbox"] {
 }
 
 #quote-card {
+  flex: 1;
   min-width: 0;
   color: var(--text-2);
   font-size: 0.8rem;
@@ -365,10 +381,6 @@ input[type="checkbox"] {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-}
-
-#quote-card {
-  flex: 1;
 }
 
 #quote-author {
@@ -537,21 +549,6 @@ input[type="checkbox"] {
 
 /* Settings */
 
-.field-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.field-grid label span {
-  display: block;
-  font-size: 0.83rem;
-  font-weight: 500;
-  color: var(--muted);
-  margin-bottom: 6px;
-}
-
 .toggle-list {
   display: grid;
   grid-template-columns: 1fr;
@@ -651,6 +648,9 @@ input[type="checkbox"] {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  --lock-media-text: #fff;
+  --lock-media-pressed-text: var(--text);
+  --end-break-border: #858b96;
 }
 
 .lock-shell[data-theme="dark"] {
@@ -665,6 +665,9 @@ input[type="checkbox"] {
   --green: #69db7c;
   --green-bg: #183b25;
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.2);
+  --lock-media-text: #14171d;
+  --lock-media-pressed-text: #14171d;
+  --end-break-border: #717b8c;
   background: #14171d;
   color: var(--text);
 }
@@ -811,10 +814,25 @@ input[type="checkbox"] {
   gap: 10px;
 }
 
+.mute-error {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: max-content;
+  max-width: min(380px, calc(100vw - 48px));
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
 .lock-media-btn {
   min-width: 112px;
   background: var(--text);
-  color: #fff;
+  color: var(--lock-media-text);
   border: 1px solid var(--text);
   border-radius: 999px;
   font-size: 0.86rem;
@@ -829,14 +847,15 @@ input[type="checkbox"] {
 .lock-media-btn[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
+  color: var(--lock-media-pressed-text);
 }
 
 .end-break-btn {
   display: block;
   margin: 0 auto;
   background: transparent;
-  color: rgba(26, 29, 35, 0.28);
-  border: 1px solid rgba(26, 29, 35, 0.15);
+  color: var(--text-2);
+  border: 1px solid var(--end-break-border);
   border-radius: 999px;
   font-size: 0.83rem;
   padding: 0.38rem 1.1rem;
@@ -846,8 +865,8 @@ input[type="checkbox"] {
 }
 
 .end-break-btn:not(:disabled):hover {
-  color: rgba(26, 29, 35, 0.6);
-  border-color: rgba(26, 29, 35, 0.35);
+  color: var(--text);
+  border-color: var(--text);
   opacity: 1;
 }
 

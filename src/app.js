@@ -37,11 +37,7 @@ const STRINGS = {
     focusShortLabel: "专注",
     breakShortLabel: "休息",
     minuteUnit: "分",
-    focusLabel: "工作时长（分钟）",
-    breakLabel: "休息时长（分钟）",
     toggleOnlineQuote: "启用在线一言刷新",
-    toggleWater: "展示喝水提醒",
-    toggleStand: "展示站立活动提醒",
     toggleAutoRestart: "休息结束后自动开始下一轮",
     toggleForceBreak: "强制休息（不可提前结束）",
     toggleLaunchOnLogin: "开机自动启动",
@@ -51,13 +47,6 @@ const STRINGS = {
     taskPlaceholder: (i) => `事项 ${i + 1}`,
     saveTasksBtn: "保存事项",
     quoteLabel: "当前一言",
-    sideNote:
-      "工作时专注，休息时离开屏幕。休息锁定页会在所有显示器上展示今日重点、一言和提醒。",
-    reminderWater: "喝水",
-    reminderStand: "站立",
-    reminderEye: "远眺",
-    reminderShoulder: "放松肩颈",
-    reminderLabel: "休息提醒",
     closeSettings: "关闭设置",
     aboutVersionPrefix: "版本",
     aboutDesc: "番茄时钟 + 休息强制锁定<br>工作时专注，休息时强制离开屏幕。",
@@ -74,13 +63,15 @@ const STRINGS = {
     endBreakBtn: "提前结束休息",
     waterReminder: "现在去喝一杯水，让眼睛离开屏幕。",
     standReminder: "站起来活动一下，肩颈和腿部都需要切换姿势。",
-    defaultReminder: "休息几分钟，不要继续坐在屏幕前。",
     toggleStatus: "切换状态",
     errSaveSettings: (e) => `保存设置失败：${e}`,
     errSaveTasks: (e) => `保存事项失败：${e}`,
     errStart: (e) => `启动失败：${e}`,
     errOp: (e) => `操作失败：${e}`,
     errInit: (e) => `初始化失败：${e}`,
+    stateRecovered: (details, backup) => `状态文件已损坏，已加载默认设置。原文件保存在 ${backup}。${details}`,
+    stateUnavailable: (details) => `无法加载状态文件，已显示默认设置。本次运行无法保存数据。${details}`,
+    launchAtLoginError: (details) => `无法更新开机自动启动。可在偏好设置中重试。${details}`,
   },
   en: {
     appDesc: "Pomodoro · Break Lock",
@@ -106,11 +97,7 @@ const STRINGS = {
     focusShortLabel: "Focus",
     breakShortLabel: "Break",
     minuteUnit: "min",
-    focusLabel: "Focus (min)",
-    breakLabel: "Break (min)",
     toggleOnlineQuote: "Enable online quote refresh",
-    toggleWater: "Show water reminder",
-    toggleStand: "Show stand-up reminder",
     toggleAutoRestart: "Auto-start next round after break",
     toggleForceBreak: "Force break (no early exit)",
     toggleLaunchOnLogin: "Launch on login",
@@ -120,13 +107,6 @@ const STRINGS = {
     taskPlaceholder: (i) => `Task ${i + 1}`,
     saveTasksBtn: "Save Tasks",
     quoteLabel: "Quote",
-    sideNote:
-      "Focus while working, step away during breaks. The lock screen shows your tasks, quote and reminders on all displays.",
-    reminderWater: "Hydrate",
-    reminderStand: "Stand",
-    reminderEye: "Look away",
-    reminderShoulder: "Stretch",
-    reminderLabel: "Break reminders",
     closeSettings: "Close settings",
     aboutVersionPrefix: "Version",
     aboutDesc:
@@ -144,13 +124,15 @@ const STRINGS = {
     endBreakBtn: "End Break Early",
     waterReminder: "Drink a glass of water and look away from the screen.",
     standReminder: "Stand up and move — your neck, shoulders and legs need a reset.",
-    defaultReminder: "Rest for a few minutes. Step away from the screen.",
     toggleStatus: "Toggle status",
     errSaveSettings: (e) => `Failed to save settings: ${e}`,
     errSaveTasks: (e) => `Failed to save tasks: ${e}`,
     errStart: (e) => `Failed to start: ${e}`,
     errOp: (e) => `Operation failed: ${e}`,
     errInit: (e) => `Initialization failed: ${e}`,
+    stateRecovered: (details, backup) => `The state file is damaged. Defaults were loaded. The original was saved to ${backup}. ${details}`,
+    stateUnavailable: (details) => `The state file could not be loaded. Defaults are shown. Saving is unavailable for this session. ${details}`,
+    launchAtLoginError: (details) => `Could not update launch at login. Retry in Preferences. ${details}`,
   },
 };
 
@@ -162,8 +144,9 @@ const state = {
   reminderTimer: null,
   lang: "zh",
   appVersion: "",
-  systemMuted: false,
+  systemMuted: null,
   mutePending: false,
+  muteError: null,
   darkMode: false,
 };
 
@@ -177,6 +160,7 @@ let durationRevision = 0;
 let preferencesRevision = 0;
 let tasksDirty = false;
 let settingsSavedBeforeClose = false;
+let muteRevision = 0;
 
 // ── Elements ───────────────────────────────────────────────────────────────────
 
@@ -187,6 +171,9 @@ const els = {
   settingsBtn: document.querySelector("#settings-btn"),
   settingsDialog: document.querySelector("#settings-dialog"),
   settingsClose: document.querySelector("#settings-close"),
+  settingsError: document.querySelector("#settings-error"),
+  stateLoadWarning: document.querySelector("#state-load-warning"),
+  launchAtLoginError: document.querySelector("#launch-at-login-error"),
   phasePill: document.querySelector("#phase-pill"),
   cycleText: document.querySelector("#cycle-text"),
   countdown: document.querySelector("#countdown"),
@@ -218,6 +205,7 @@ const els = {
   lockQuote: document.querySelector("#lock-quote"),
   lockReminder: document.querySelector("#lock-reminder"),
   muteMediaBtn: document.querySelector("#mute-media-btn"),
+  muteError: document.querySelector("#mute-error"),
   darkModeBtn: document.querySelector("#dark-mode-btn"),
 };
 
@@ -271,9 +259,32 @@ function applyI18n() {
 function updateMuteUi() {
   if (!els.muteMediaBtn) return;
   els.muteMediaBtn.textContent = state.systemMuted ? T.unmuteMediaBtn : T.muteMediaBtn;
-  els.muteMediaBtn.setAttribute("aria-pressed", String(state.systemMuted));
+  els.muteMediaBtn.setAttribute("aria-pressed", String(state.systemMuted === true));
   els.muteMediaBtn.setAttribute("aria-busy", String(state.mutePending));
-  els.muteMediaBtn.disabled = state.mutePending;
+  els.muteMediaBtn.disabled = state.mutePending || (state.systemMuted === null && state.muteError === null);
+  els.muteError.textContent = state.muteError === null ? "" : T.errOp(state.muteError);
+  els.muteError.hidden = state.muteError === null;
+}
+
+async function syncSystemMute(toggle = false) {
+  if (state.mutePending) return;
+  const retrying = state.muteError !== null;
+  state.mutePending = true;
+  state.muteError = null;
+  const revision = muteRevision;
+  updateMuteUi();
+  try {
+    if (!toggle || retrying || state.systemMuted === null) {
+      const muted = await invoke("get_system_mute");
+      if (revision === muteRevision) state.systemMuted = muted;
+    }
+    if (toggle) await invoke("set_system_mute", { muted: !state.systemMuted });
+  } catch (err) {
+    state.muteError = String(err);
+  } finally {
+    state.mutePending = false;
+    updateMuteUi();
+  }
 }
 
 function updateDarkModeUi() {
@@ -359,23 +370,23 @@ function applyTasks(snapshot) {
     });
   }
   els.statusBtns.forEach((btn, i) => {
-    // When dirty, check the live input value so the button enabled-state stays correct.
-    const text = tasksDirty
-      ? (els.taskInputs[i]?.value ?? "")
-      : (snapshot.todayTasks[i] ?? "");
-    const hasText = text.trim().length > 0;
-    const status = hasText ? (snapshot.taskStatuses?.[i] ?? "none") : "none";
+    const savedText = (snapshot.todayTasks[i] ?? "").trim();
+    const isSaved = savedText !== "" && els.taskInputs[i].value.trim() === savedText;
+    const status = isSaved ? (snapshot.taskStatuses?.[i] ?? "none") : "none";
     btn.dataset.status = status;
     btn.textContent = STATUS_ICON[status] ?? "○";
-    btn.disabled = !hasText;
-    btn.closest(".task-item")?.setAttribute("data-status", hasText ? status : "none");
+    btn.disabled = !isSaved;
+    btn.closest(".task-item")?.setAttribute("data-status", status);
   });
 }
 
 function renderMain(snapshot) {
   els.phasePill.textContent = phaseLabel(snapshot.phase);
   els.cycleText.textContent = T.cyclesText(snapshot.completedCycles);
-  els.countdown.textContent = formatDuration(snapshot.remainingSeconds || snapshot.totalSeconds);
+  const seconds = snapshot.phase === "idle"
+    ? snapshot.settings.focusMinutes * 60
+    : snapshot.remainingSeconds;
+  els.countdown.textContent = formatDuration(seconds);
   els.statusText.textContent = statusCopy(snapshot);
   const quote = normalizeQuote(snapshot.quote);
   els.quoteCard.textContent = quote ? formatQuote({ text: quote.text }, T.quoteFallback) : T.quoteFallback;
@@ -384,7 +395,7 @@ function renderMain(snapshot) {
   els.startBtn.disabled = snapshot.phase !== "idle";
   els.pauseBtn.disabled = snapshot.phase !== "focus" || snapshot.paused;
   els.resumeBtn.disabled = snapshot.phase !== "focus" || !snapshot.paused;
-  els.cancelBtn.disabled = snapshot.phase === "idle";
+  els.cancelBtn.disabled = snapshot.phase === "idle" || (snapshot.phase === "break" && snapshot.settings.forceBreak);
 }
 
 function renderLock(snapshot) {
@@ -409,17 +420,31 @@ function renderLock(snapshot) {
   els.endBreakBtn.hidden = snapshot.settings.forceBreak !== false;
 }
 
+function renderStartupWarnings(snapshot) {
+  const warning = snapshot.stateLoadWarning;
+  const stateMessage = warning?.backupPath
+    ? T.stateRecovered(warning.details, warning.backupPath)
+    : warning ? T.stateUnavailable(warning.details) : "";
+  const launchMessage = snapshot.launchAtLoginError ? T.launchAtLoginError(snapshot.launchAtLoginError) : "";
+  for (const [element, message] of [[els.stateLoadWarning, stateMessage], [els.launchAtLoginError, launchMessage]]) {
+    if (element.textContent !== message) element.textContent = message;
+    element.hidden = !message;
+  }
+}
+
 function renderContent(snapshot) {
   if (!isLockView) {
     applySettings(snapshot);
     applyTasks(snapshot);
     renderMain(snapshot);
+    renderStartupWarnings(snapshot);
   } else {
     renderLock(snapshot);
   }
 }
 
 function render(snapshot) {
+  if (state.snapshot && snapshot.revision < state.snapshot.revision) return;
   const previousDate = state.snapshot?.todayDate;
   if (previousDate && snapshot.todayDate && previousDate !== snapshot.todayDate) {
     // A new business day must replace even unsaved values left in the inputs;
@@ -440,28 +465,32 @@ async function loadSnapshot() {
 }
 
 async function saveSettings({ durationRevisionAtStart, preferencesRevisionAtStart } = {}) {
+  els.settingsError.hidden = true;
   try {
     const settings = {
-      focusMinutes: Number(els.focusMinutes.value) || 25,
-      breakMinutes: Number(els.breakMinutes.value) || 5,
+      ...readTimerDurations(),
       enableOnlineQuote: els.onlineQuote.checked,
       autoRestart: els.autoRestart.checked,
       forceBreak: els.forceBreak.checked,
       launchOnLogin: els.launchOnLogin.checked,
-      language: state.lang,
     };
-    await invoke("save_settings", { settings });
+    await invoke("save_settings", { settings, syncLaunchOnLogin: preferencesRevisionAtStart !== undefined });
     if (durationRevisionAtStart === durationRevision) durationDirty = false;
     if (preferencesRevisionAtStart === preferencesRevision) preferencesDirty = false;
     return true;
   } catch (err) {
-    els.statusText.textContent = T.errSaveSettings(err);
+    if (els.settingsDialog.open) {
+      els.settingsError.textContent = T.errSaveSettings(err);
+      els.settingsError.hidden = false;
+    } else {
+      els.statusText.textContent = T.errSaveSettings(err);
+    }
     return false;
   }
 }
 
 function normalizeDuration(input, min, max, fallback) {
-  const parsed = Number(input.value);
+  const parsed = input.valueAsNumber;
   const value = Number.isFinite(parsed)
     ? Math.min(max, Math.max(min, Math.round(parsed)))
     : fallback;
@@ -469,10 +498,15 @@ function normalizeDuration(input, min, max, fallback) {
   return value;
 }
 
-async function persistTimerDurations() {
+function readTimerDurations() {
   const settings = state.snapshot?.settings;
-  normalizeDuration(els.focusMinutes, 1, 180, settings?.focusMinutes ?? 25);
-  normalizeDuration(els.breakMinutes, 1, 60, settings?.breakMinutes ?? 5);
+  return {
+    focusMinutes: normalizeDuration(els.focusMinutes, 1, 180, settings?.focusMinutes ?? 25),
+    breakMinutes: normalizeDuration(els.breakMinutes, 1, 60, settings?.breakMinutes ?? 5),
+  };
+}
+
+async function persistTimerDurations() {
   durationDirty = true;
   await saveSettings({ durationRevisionAtStart: durationRevision });
 }
@@ -481,7 +515,9 @@ async function saveTasks() {
   try {
     const tasks = els.taskInputs.map((input) => input.value.trim());
     await invoke("set_today_tasks", { tasks });
-    tasksDirty = false;
+    if (els.taskInputs.every((input, i) => input.value.trim() === tasks[i])) {
+      tasksDirty = false;
+    }
   } catch (err) {
     els.statusText.textContent = T.errSaveTasks(err);
   }
@@ -493,21 +529,14 @@ function bindEvents() {
   if (!isLockView) {
     els.langBtn.addEventListener("click", async () => {
       const newLang = state.lang === "zh" ? "en" : "zh";
-      setLang(newLang);
-      if (state.snapshot) renderContent(state.snapshot);
+      els.langBtn.disabled = true;
       try {
-        await invoke("save_settings", {
-          settings: {
-            focusMinutes: Number(els.focusMinutes.value) || 25,
-            breakMinutes: Number(els.breakMinutes.value) || 5,
-            enableOnlineQuote: els.onlineQuote.checked,
-            autoRestart: els.autoRestart.checked,
-            forceBreak: els.forceBreak.checked,
-            launchOnLogin: els.launchOnLogin.checked,
-            language: newLang,
-          },
-        });
-      } catch (_) {}
+        await invoke("set_language", { language: newLang });
+      } catch (err) {
+        els.statusText.textContent = T.errSaveSettings(err);
+      } finally {
+        els.langBtn.disabled = false;
+      }
     });
 
     // Mark settings/tasks dirty as soon as the user edits, so per-second
@@ -528,16 +557,15 @@ function bindEvents() {
       })
     );
     els.taskInputs.forEach((input) =>
-      input.addEventListener("input", () => { tasksDirty = true; })
+      input.addEventListener("input", () => {
+        tasksDirty = true;
+        if (state.snapshot) applyTasks(state.snapshot);
+      })
     );
 
     els.startBtn.addEventListener("click", async () => {
       try {
-        const config = {
-          focusMinutes: Number(els.focusMinutes.value) || 25,
-          breakMinutes: Number(els.breakMinutes.value) || 5,
-        };
-        await invoke("start_pomodoro", { config });
+        await invoke("start_pomodoro", { config: readTimerDurations() });
       } catch (err) {
         els.statusText.textContent = T.errStart(err);
       }
@@ -553,11 +581,16 @@ function bindEvents() {
       try { await invoke("cancel_pomodoro"); } catch (err) { els.statusText.textContent = T.errOp(err); }
     });
     els.saveSettingsBtn.addEventListener("click", async () => {
+      els.saveSettingsBtn.disabled = true;
       const revision = preferencesRevision;
-      if (await saveSettings({ preferencesRevisionAtStart: revision })) {
-        if (revision !== preferencesRevision) return;
-        settingsSavedBeforeClose = true;
-        els.settingsDialog.close();
+      try {
+        if (await saveSettings({ preferencesRevisionAtStart: revision })) {
+          if (revision !== preferencesRevision || !els.settingsDialog.open) return;
+          settingsSavedBeforeClose = true;
+          els.settingsDialog.close();
+        }
+      } finally {
+        els.saveSettingsBtn.disabled = false;
       }
     });
     els.saveTasksBtn.addEventListener("click", saveTasks);
@@ -578,6 +611,7 @@ function bindEvents() {
       if (dialog.open) dialog.close();
       preferencesDirty = false;
       if (state.snapshot) applyPreferenceInputs(state.snapshot);
+      els.settingsError.hidden = true;
       els.settingsDialog.showModal();
     });
     els.settingsClose.addEventListener("click", () => els.settingsDialog.close());
@@ -615,21 +649,8 @@ function bindEvents() {
     els.endBreakBtn.addEventListener("click", async () => {
       try { await invoke("exit_break_lock"); } catch (_) {}
     });
-    els.muteMediaBtn.addEventListener("click", async () => {
-      if (state.mutePending) return;
-      const nextMuted = !state.systemMuted;
-      state.mutePending = true;
-      updateMuteUi();
-      try {
-        await invoke("set_system_mute", { muted: nextMuted });
-      } catch (err) {
-        els.muteMediaBtn.textContent = T.errOp(err);
-        setTimeout(updateMuteUi, 1800);
-      } finally {
-        state.mutePending = false;
-        els.muteMediaBtn.disabled = false;
-        els.muteMediaBtn.setAttribute("aria-busy", "false");
-      }
+    els.muteMediaBtn.addEventListener("click", () => {
+      void syncSystemMute(true);
     });
     window.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && state.snapshot?.settings.forceBreak === false) {
@@ -637,7 +658,8 @@ function bindEvents() {
         invoke("exit_break_lock").catch(() => {});
         return;
       }
-      if (["Escape", "F4"].includes(event.key) || event.metaKey || event.altKey) {
+      const refreshShortcut = event.ctrlKey && (event.code === "KeyR" || event.key.toLowerCase() === "r");
+      if (["Escape", "F4", "F5"].includes(event.key) || refreshShortcut || event.metaKey || event.altKey) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -668,10 +690,14 @@ async function init() {
     applyI18n();
   } catch (_) {}
 
-  await listen("system-mute://changed", (event) => {
-    state.systemMuted = Boolean(event.payload);
-    updateMuteUi();
-  });
+  if (isLockView) {
+    await listen("system-mute://changed", (event) => {
+      muteRevision += 1;
+      state.systemMuted = Boolean(event.payload);
+      state.muteError = null;
+      updateMuteUi();
+    });
+  }
   await listen("pomodoro://state", (event) => {
     render(event.payload);
   });
@@ -703,6 +729,7 @@ async function init() {
         await loadSnapshot();
         await invoke("lock_window_ready", { generation });
         acknowledgedGeneration = generation;
+        void syncSystemMute();
       } catch (error) {
         console.error("Lock readiness probe failed", error);
       } finally {

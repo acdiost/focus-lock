@@ -10,7 +10,7 @@
 
 - **番茄计时** — 可配置工作 / 休息时长，持久化保存
 - **多屏锁定** — 休息开始时在每台显示器上创建全屏覆盖窗口
-- **macOS 全屏隔离** — 休息期间隐藏菜单栏与 Dock，窗口层级高于系统状态栏，禁用 Cmd+Option+Esc 强制退出
+- **macOS 全屏隔离** — 休息期间隐藏菜单栏与 Dock，限制应用切换，键盘焦点可以在锁屏面板间切换
 - **今日重要事项** — 最多 3 条，按自然日自动清空，锁屏界面同步展示
 - **一言** — 调用 [hitokoto.cn](https://v1.hitokoto.cn/) API，24 小时缓存，离线时自动使用本地文案
 - **健康提醒** — 喝水 / 站立活动提醒，在锁屏界面轮播
@@ -171,7 +171,7 @@ focus-lock/
 │   ├── app.js              # 全部客户端逻辑
 │   └── style.css           # 样式
 ├── src-tauri/
-│   ├── src/main.rs         # 全部后端逻辑（~1100 行）
+│   ├── src/main.rs         # Rust 后端与单元测试
 │   ├── capabilities/       # Tauri v2 权限配置
 │   ├── icons/              # 应用图标（由 scripts/gen-icons.mjs 生成）
 │   └── tauri.conf.json     # Tauri 配置
@@ -183,10 +183,14 @@ focus-lock/
 
 | 模块 | 描述 |
 |------|------|
-| `PersistentState` | 序列化到系统应用目录（JSON）；保存设置、今日任务、一言缓存、完成轮次；按自然日自动重置每日数据 |
+| `PersistentState` | 原子替换系统应用目录中的 JSON 文件。状态文件损坏时备份原文件并显示路径。无法读取或备份时停止写入。 |
 | `RuntimeState` | 内存状态；当前阶段（`Idle` / `Focus` / `Break`）、剩余秒数、暂停标志 |
-| 后台计时线程 | 每秒 tick，驱动阶段转换，通过 `pomodoro://state` 事件向前端推送快照 |
-| `sync_lock_windows` | 休息开始时为每台显示器创建无边框全屏 `WebviewWindow`；macOS 额外设置窗口层级（`NSScreenSaverWindowLevel`）并隐藏菜单栏 |
+| 后台计时线程 | 每秒检查计时并驱动阶段转换。通过 `pomodoro://state` 推送带顺序号的快照，前端和托盘忽略迟到的旧状态。 |
+| 阶段转换 | 手动启动仅限待机阶段。强制休息启用时，后端拒绝取消和提前结束，包括锁屏准备期间。 |
+| `sync_lock_windows` | 休息开始时为每台显示器准备无边框全屏覆盖层。macOS 使用可接收键盘焦点的原生面板，Windows 禁用锁屏 WebView2 的浏览器快捷键。 |
+| 锁屏静音 | 每轮锁屏从系统读取当前静音状态，操作成功后向所有锁屏窗口同步。 |
+| Linux 开机自启动 | 在 XDG 配置目录下写入 `autostart` 条目。AppImage 使用原始文件路径。 |
+| 自启动错误 | 启动时显示同步错误，偏好设置内显示修改失败的原因。修复系统路径或权限后，可在偏好设置中重新保存。 |
 | `build_tray_menu` | 根据当前阶段动态构建托盘右键菜单（基于 Tauri v2 `Menu`/`MenuItem` API），每次状态变更时刷新 |
 | `tray_icon` | 嵌入式 PNG（`include_bytes!`），macOS 启用模板模式自动适配深浅色主题 |
 

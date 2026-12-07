@@ -17,6 +17,9 @@
         <button id="about-btn" class="about-btn" data-i18n="aboutBtn">关于</button>
       </header>
 
+      <p id="state-load-warning" class="startup-warning" role="alert" hidden></p>
+      <p id="launch-at-login-error" class="startup-warning" role="alert" hidden></p>
+
       <dialog id="about-dialog">
         <div class="about-inner">
           <button id="about-close" class="about-close">✕</button>
@@ -58,6 +61,7 @@
             </label>
           </div>
           <button id="save-settings-btn" class="primary settings-save" data-i18n="saveSettingsBtn">保存设置</button>
+          <p id="settings-error" class="settings-error" role="alert" hidden></p>
         </div>
       </dialog>
 
@@ -96,15 +100,15 @@
           </div>
           <div class="task-list">
             <div class="task-item">
-              <button class="status-btn" data-index="0" data-status="none" data-i18n-title="toggleStatus">○</button>
+              <button class="status-btn" data-index="0" data-status="none" data-i18n-title="toggleStatus" disabled>○</button>
               <input id="task-0" maxlength="60" placeholder="事项 1" />
             </div>
             <div class="task-item">
-              <button class="status-btn" data-index="1" data-status="none" data-i18n-title="toggleStatus">○</button>
+              <button class="status-btn" data-index="1" data-status="none" data-i18n-title="toggleStatus" disabled>○</button>
               <input id="task-1" maxlength="60" placeholder="事项 2" />
             </div>
             <div class="task-item">
-              <button class="status-btn" data-index="2" data-status="none" data-i18n-title="toggleStatus">○</button>
+              <button class="status-btn" data-index="2" data-status="none" data-i18n-title="toggleStatus" disabled>○</button>
               <input id="task-2" maxlength="60" placeholder="事项 3" />
             </div>
           </div>
@@ -146,8 +150,9 @@
         </div>
       </div>
       <div class="lock-toolbar">
+        <p id="mute-error" class="mute-error" role="alert" hidden></p>
         <button id="dark-mode-btn" class="lock-media-btn" aria-pressed="false" data-i18n="darkModeBtn">暗色模式</button>
-        <button id="mute-media-btn" class="lock-media-btn" data-i18n="muteMediaBtn">静音</button>
+        <button id="mute-media-btn" class="lock-media-btn" data-i18n="muteMediaBtn" disabled>静音</button>
       </div>
     </section>
 

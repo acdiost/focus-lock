@@ -6,7 +6,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use std::{
 use std::process::Command;
 
 #[cfg(target_os = "macos")]
-use std::{collections::HashMap, sync::OnceLock};
+use std::collections::HashMap;
 
 use chrono::Local;
 use reqwest::Client;
@@ -124,6 +124,7 @@ struct RuntimeState {
     lock_setup_failures: u32,
     ready_lock_windows: HashSet<String>,
     focus_lock_window: Option<String>,
+    snapshot_revision: u64,
 }
 
 impl Default for RuntimeState {
@@ -144,6 +145,7 @@ impl Default for RuntimeState {
             lock_setup_failures: 0,
             ready_lock_windows: HashSet::new(),
             focus_lock_window: None,
+            snapshot_revision: 0,
         }
     }
 }
@@ -151,6 +153,7 @@ impl Default for RuntimeState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    revision: u64,
     phase: Phase,
     remaining_seconds: u64,
     total_seconds: u64,
@@ -163,6 +166,8 @@ struct Snapshot {
     today_tasks: Vec<String>,
     task_statuses: Vec<String>,
     quote: Quote,
+    state_load_warning: Option<StateLoadWarning>,
+    launch_at_login_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,18 +188,31 @@ struct HitokotoResponse {
 struct AppState {
     persistent: Mutex<PersistentState>,
     runtime: Mutex<RuntimeState>,
-    last_tray_key: Mutex<String>,
+    last_tray_menu: Mutex<(u64, String)>,
+    quote_client: OnceLock<Option<Client>>,
+    quote_refresh: tauri::async_runtime::Mutex<()>,
+    launch_at_login_error: Mutex<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateLoadWarning {
+    details: String,
+    backup_path: Option<String>,
+}
+
+struct StateStorage {
+    file: Result<PathBuf, String>,
+    warning: Option<StateLoadWarning>,
 }
 
 fn today_string() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
-fn state_file_path(app: &AppHandle) -> PathBuf {
-    let mut root = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
-    root.push("Focus Lock");
-    root.push(STATE_FILE_NAME);
-    root
+fn writable_state_file(app: &AppHandle) -> std::io::Result<&Path> {
+    app.state::<StateStorage>().inner().file.as_deref()
+        .map_err(|error| std::io::Error::other(error.clone()))
 }
 
 fn ensure_date_fresh(persistent: &mut PersistentState, today: &str) -> bool {
@@ -226,25 +244,74 @@ fn record_completed_cycle(persistent: &mut PersistentState) {
     record_completed_cycle_for_date(persistent, &today_string());
 }
 
-fn load_persistent_state(app: &AppHandle) -> PersistentState {
-    let file = state_file_path(app);
-    if let Ok(contents) = fs::read_to_string(&file) {
-        if let Ok(mut state) = serde_json::from_str::<PersistentState>(&contents) {
-            if ensure_today_fresh(&mut state) {
-                let _ = persist_state(app, &state);
+fn load_persistent_state(file: tauri::Result<PathBuf>) -> (PersistentState, StateStorage) {
+    let file = match file {
+        Ok(file) => file,
+        Err(error) => return unavailable_state(error.to_string()),
+    };
+
+    let (state, warning) = match fs::read(&file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (PersistentState::default(), None),
+        Err(error) => return unavailable_state(format!("{}: {error}", file.display())),
+        Ok(contents) => match serde_json::from_slice::<PersistentState>(&contents) {
+            Ok(mut state) => {
+                if ensure_today_fresh(&mut state) {
+                    if let Err(error) = write_persistent_state(&file, &state) {
+                        eprintln!("failed to update loaded state {}: {error}", file.display());
+                    }
+                }
+                (state, None)
             }
-            return state;
-        }
-    }
-    PersistentState::default()
+            Err(error) => {
+                let backup = file.with_added_extension(format!(
+                    "corrupt-{}-{}", Local::now().timestamp_nanos_opt().unwrap_or_default(), std::process::id(),
+                ));
+                if let Err(backup_error) = fs::rename(&file, &backup) {
+                    return unavailable_state(format!(
+                        "{}: {error}. Failed to move it to {}: {backup_error}",
+                        file.display(), backup.display(),
+                    ));
+                }
+                (PersistentState::default(), Some(StateLoadWarning {
+                    details: error.to_string(),
+                    backup_path: Some(backup.display().to_string()),
+                }))
+            }
+        },
+    };
+    (state, StateStorage { file: Ok(file), warning })
+}
+
+fn unavailable_state(details: String) -> (PersistentState, StateStorage) {
+    let warning = Some(StateLoadWarning { details: details.clone(), backup_path: None });
+    (PersistentState::default(), StateStorage { file: Err(details), warning })
 }
 
 fn persist_state(app: &AppHandle, state: &PersistentState) -> tauri::Result<()> {
-    let file = state_file_path(app);
+    write_persistent_state(writable_state_file(app)?, state)
+}
+
+fn write_persistent_state(file: &Path, state: &PersistentState) -> tauri::Result<()> {
+    write_atomic_file(file, &serde_json::to_vec_pretty(state)?)?;
+    Ok(())
+}
+
+fn write_atomic_file(file: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(file, serde_json::to_vec_pretty(state)?)?;
+    let temp = file.with_added_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut output = fs::File::create(&temp)?;
+        output.write_all(data)?;
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&temp, file)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -283,8 +350,11 @@ fn build_snapshot(app: &AppHandle) -> Snapshot {
     if ensure_today_fresh(&mut persistent) {
         let _ = persist_state(app, &persistent);
     }
-    let runtime = state.runtime.lock().unwrap();
+    let mut runtime = state.runtime.lock().unwrap();
+    runtime.snapshot_revision += 1;
+    let launch_at_login_error = state.launch_at_login_error.lock().unwrap().clone();
     Snapshot {
+        revision: runtime.snapshot_revision,
         phase: runtime.phase,
         remaining_seconds: runtime.remaining_seconds,
         total_seconds: runtime.total_seconds,
@@ -297,6 +367,8 @@ fn build_snapshot(app: &AppHandle) -> Snapshot {
         today_tasks: persistent.today_tasks.clone(),
         task_statuses: persistent.task_statuses.clone(),
         quote: runtime.current_quote.clone(),
+        state_load_warning: app.state::<StateStorage>().warning.clone(),
+        launch_at_login_error,
     }
 }
 
@@ -397,55 +469,91 @@ fn build_tray_menu(
     Ok(menu)
 }
 
-fn update_tray_menu(app: &AppHandle) {
+fn update_tray_menu(app: &AppHandle, snapshot: Snapshot) -> tauri::Result<()> {
     let state = app.state::<AppState>();
-    let (phase, paused) = {
-        let r = state.runtime.lock().unwrap();
-        (r.phase, r.paused)
-    };
-    let (cycles, force_break, tasks, language) = {
-        let p = state.persistent.lock().unwrap();
-        let tasks: Vec<(String, String)> = p
-            .today_tasks.iter().zip(p.task_statuses.iter())
-            .map(|(t, s)| (t.clone(), s.clone()))
-            .collect();
-        (p.completed_cycles, p.settings.force_break, tasks, p.settings.language.clone())
-    };
+    let mut last_menu = state.last_tray_menu.lock().unwrap();
+    if snapshot.revision <= last_menu.0 {
+        return Ok(());
+    }
+    last_menu.0 = snapshot.revision;
 
-    let tasks_key: String = tasks.iter().map(|(t, s)| format!("{t}:{s}|")).collect();
-    let new_key = format!("{phase:?}|{paused}|{cycles}|{force_break}|{language}|{tasks_key}");
-    {
-        let mut last_key = state.last_tray_key.lock().unwrap();
-        if *last_key == new_key {
-            return;
-        }
-        *last_key = new_key;
+    let tasks: Vec<_> = snapshot.today_tasks.into_iter().zip(snapshot.task_statuses).collect();
+    let phase = snapshot.phase;
+    let paused = snapshot.paused;
+    let cycles = snapshot.completed_cycles;
+    let force_break = snapshot.settings.force_break;
+    let language = snapshot.settings.language;
+    let new_key = format!("{phase:?}|{paused}|{cycles}|{force_break}|{language}|{tasks:?}");
+    if new_key == last_menu.1 {
+        return Ok(());
     }
 
-    if let Ok(menu) = build_tray_menu(app, phase, paused, cycles, force_break, &tasks, &language) {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            let _ = tray.set_menu(Some(menu));
-        }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let menu = build_tray_menu(app, phase, paused, cycles, force_break, &tasks, &language)?;
+        tray.set_menu(Some(menu))?;
+        last_menu.1 = new_key;
     }
+    Ok(())
 }
 
 fn emit_snapshot(app: &AppHandle) {
     let snapshot = build_snapshot(app);
-    let _ = app.emit("pomodoro://state", snapshot);
-    update_tray_menu(app);
+    let _ = app.emit("pomodoro://state", &snapshot);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(error) = update_tray_menu(&handle, snapshot) {
+            eprintln!("failed to update tray menu: {error}");
+        }
+    });
 }
 
 // ── Launch at login ─────────────────────────────────────
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn update_launch_file(path: &Path, contents: Option<&str>) -> tauri::Result<()> {
+    let result = match contents {
+        Some(contents) => write_atomic_file(path, contents.as_bytes()),
+        None => ignore_missing(fs::remove_file(path)),
+    };
+    result.map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
-fn apply_launch_at_login(enable: bool) {
-    let Some(home) = std::env::var("HOME").ok() else { return };
-    let plist_path = std::path::PathBuf::from(home)
-        .join("Library/LaunchAgents/com.acdiost.focuslock.plist");
+fn escape_plist_path(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        escaped.push_str(match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '\r' => "&#13;",
+            _ => {
+                escaped.push(ch);
+                continue;
+            }
+        });
+    }
+    escaped
+}
+
+#[cfg(target_os = "macos")]
+fn apply_launch_at_login(app: &AppHandle, enable: bool) -> tauri::Result<()> {
+    let plist_path = app.path().home_dir()?.join("Library/LaunchAgents/com.acdiost.focuslock.plist");
 
     if enable {
-        let Ok(exe) = std::env::current_exe() else { return };
-        let exe_str = exe.to_string_lossy();
+        let exe = std::env::current_exe()?;
+        let exe_str = escape_plist_path(&exe.to_string_lossy());
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -465,45 +573,85 @@ fn apply_launch_at_login(enable: bool) {
              </dict>\n\
              </plist>\n"
         );
-        if let Some(dir) = plist_path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let _ = fs::write(&plist_path, plist);
+        update_launch_file(&plist_path, Some(&plist))
     } else {
-        let _ = fs::remove_file(&plist_path);
+        update_launch_file(&plist_path, None)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn apply_launch_at_login(enable: bool) {
+fn apply_launch_at_login(_app: &AppHandle, enable: bool) -> tauri::Result<()> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     use winreg::RegKey;
 
-    let Ok(run_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-        KEY_SET_VALUE,
-    ) else {
-        return;
+    const RUN_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let run_key = match user.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+        Ok(key) => key,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !enable {
+                return Ok(());
+            }
+            user.create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?.0
+        }
+        Err(error) => return Err(error.into()),
     };
 
     if enable {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = run_key.set_value("Focus Lock", &exe.to_string_lossy().as_ref());
-        }
+        let exe = std::env::current_exe()?;
+        let mut command = std::ffi::OsString::with_capacity(exe.as_os_str().len() + 2);
+        command.push("\"");
+        command.push(exe);
+        command.push("\"");
+        run_key.set_value("Focus Lock", &command)?;
     } else {
-        let _ = run_key.delete_value("Focus Lock");
+        ignore_missing(run_key.delete_value("Focus Lock"))?;
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn apply_launch_at_login(enable: bool) {
-    let Some(home) = std::env::var("HOME").ok() else { return };
-    let autostart_dir = std::path::PathBuf::from(home).join(".config/autostart");
-    let desktop_path = autostart_dir.join("com.acdiost.focuslock.desktop");
+fn desktop_exec_path(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for ch in path.chars() {
+        // Desktop Entry string escaping is decoded before Exec quoting.
+        match ch {
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                quoted.push_str(r"\\");
+                quoted.push(ch);
+            }
+            '\n' => quoted.push_str(r"\n"),
+            '\r' => quoted.push_str(r"\r"),
+            '\t' => quoted.push_str(r"\t"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(target_os = "linux")]
+fn apply_launch_at_login(app: &AppHandle, enable: bool) -> tauri::Result<()> {
+    let desktop_path = app.path().config_dir()?.join("autostart/com.acdiost.focuslock.desktop");
 
     if enable {
-        let Ok(exe) = std::env::current_exe() else { return };
-        let exe_str = exe.to_string_lossy();
+        let exe = std::env::current_exe()?;
+        let env = app.env();
+        // The mounted executable disappears when the AppImage exits.
+        let exe = match (env.appdir, env.appimage) {
+            (Some(mount), Some(image)) if exe.starts_with(&mount) => {
+                let image = PathBuf::from(image);
+                if !image.is_absolute() || !image.is_file() {
+                    return Err(std::io::Error::other("Invalid APPIMAGE path").into());
+                }
+                image
+            }
+            _ => exe,
+        };
+        let exe_str = desktop_exec_path(&exe.to_string_lossy());
         let content = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -515,20 +663,26 @@ fn apply_launch_at_login(enable: bool) {
              NoDisplay=false\n\
              X-GNOME-Autostart-enabled=true\n"
         );
-        let _ = fs::create_dir_all(&autostart_dir);
-        let _ = fs::write(&desktop_path, content);
+        update_launch_file(&desktop_path, Some(&content))
     } else {
-        let _ = fs::remove_file(&desktop_path);
+        update_launch_file(&desktop_path, None)
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn apply_launch_at_login(_enable: bool) {}
+fn apply_launch_at_login(_app: &AppHandle, enable: bool) -> tauri::Result<()> {
+    if enable {
+        return Err(std::io::Error::other("Launch at login is unavailable on this platform").into());
+    }
+    Ok(())
+}
 
 fn current_quote(persistent: &PersistentState) -> Quote {
     persistent
         .quote_cache
-        .clone()
+        .as_ref()
+        .filter(|quote| !quote.text.trim().is_empty())
+        .cloned()
         .unwrap_or_else(|| local_quote_for_seed(local_quote_seed()))
 }
 
@@ -558,30 +712,85 @@ fn macos_lock_panels() -> &'static Mutex<HashMap<String, MacosLockPanel>> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_lock_panel_class() -> &'static objc::runtime::Class {
+    use objc::{sel, sel_impl};
+    use objc::declare::ClassDecl;
+    use objc::runtime::{Class, Object, Sel, BOOL, YES};
+    use std::sync::LazyLock;
+
+    extern "C" fn can_become_key(_panel: &Object, _selector: Sel) -> BOOL {
+        YES
+    }
+
+    static CLASS: LazyLock<usize> = LazyLock::new(|| unsafe {
+        let superclass = Class::get("NSPanel").expect("NSPanel class is unavailable");
+        let mut declaration = ClassDecl::new("FocusLockPanel", superclass)
+            .expect("FocusLockPanel is already registered");
+        // AppKit's default borderless panel cannot become key.
+        declaration.add_method(
+            sel!(canBecomeKeyWindow),
+            can_become_key as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        declaration.register() as *const Class as usize
+    });
+    unsafe { &*(*CLASS as *const Class) }
+}
+
+#[cfg(target_os = "macos")]
 extern "C" fn macos_panel_did_resign_key(
     _delegate: &objc::runtime::Object,
     _selector: objc::runtime::Sel,
     notification: *mut objc::runtime::Object,
 ) {
-    unsafe {
-        use objc::{class, msg_send, sel, sel_impl};
-        use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+    use objc::runtime::Object;
 
+    unsafe {
         let panel: *mut Object = msg_send![notification, object];
         if panel.is_null() {
             return;
         }
-        let visible: i8 = msg_send![panel, isVisible];
-        if visible == 0 {
+
+        // AppKit can post the resignation before it assigns the next key window.
+        let retained: *mut Object = msg_send![panel, retain];
+        let panel_address = retained as usize;
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let panel = panel_address as *mut Object;
+            macos_restore_lock_focus(panel);
+            let _: () = msg_send![panel, release];
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn macos_restore_lock_focus(panel: *mut objc::runtime::Object) {
+    use objc::{class, msg_send, sel, sel_impl};
+    use objc::runtime::Object;
+
+    let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+    let key_window: *mut Object = msg_send![ns_app, keyWindow];
+    let key_is_lock = {
+        let panels = macos_lock_panels().lock().unwrap();
+        if !panels.values().any(|entry| entry.panel == panel as usize) {
             return;
         }
+        panels.values().any(|entry| entry.panel == key_window as usize)
+    };
+    let active: i8 = msg_send![ns_app, isActive];
+    if key_is_lock && active != 0 {
+        return;
+    }
 
-        let _: () = msg_send![panel, setCollectionBehavior: MACOS_LOCK_COLLECTION_BEHAVIOR];
-        let _: () = msg_send![panel, setLevel: MACOS_LOCK_WINDOW_LEVEL];
-        let _: () = msg_send![panel, orderFrontRegardless];
-        let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
-        let _: () = msg_send![ns_app, activateIgnoringOtherApps: 1_i8];
-        let _: () = msg_send![panel, makeKeyWindow];
+    let target = if key_is_lock { key_window } else { panel };
+    let visible: i8 = msg_send![target, isVisible];
+    if visible != 0 {
+        let _: () = msg_send![target, setCollectionBehavior: MACOS_LOCK_COLLECTION_BEHAVIOR];
+        let _: () = msg_send![target, setLevel: MACOS_LOCK_WINDOW_LEVEL];
+        let _: () = msg_send![target, orderFrontRegardless];
+        if active == 0 {
+            let _: () = msg_send![ns_app, activateIgnoringOtherApps: 1_i8];
+        }
+        let _: () = msg_send![target, makeKeyWindow];
     }
 }
 
@@ -681,7 +890,7 @@ unsafe impl objc::Encode for MacRect {
 // Synchronously hide the macOS menu bar and dock before any lock window is shown.
 // Blocks the calling (timer) thread until the main thread has applied the options.
 // Presentation flags 186 =
-// HideDock(2)|HideMenuBar(8)|DisableAppleMenu(16)|DisableForceQuit(32)|DisableHideApplication(128)
+// HideDock(2)|HideMenuBar(8)|DisableAppleMenu(16)|DisableProcessSwitching(32)|DisableSessionTermination(128)
 #[cfg(target_os = "macos")]
 fn macos_hide_chrome_sync(app: &AppHandle) -> tauri::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -715,7 +924,7 @@ fn macos_hide_chrome_sync(_app: &AppHandle) -> tauri::Result<()> {
 // its own does not cross that application boundary.
 // Background #fdf9f5 matches the CSS lock-shell background exactly.
 #[cfg(target_os = "macos")]
-fn macos_show_locks(app: &AppHandle, labels: Vec<String>) -> tauri::Result<()> {
+fn macos_show_locks(app: &AppHandle, generation: u64, labels: Vec<String>) -> tauri::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<tauri::Result<()>>();
     let app2 = app.clone();
     app.run_on_main_thread(move || unsafe {
@@ -724,6 +933,11 @@ fn macos_show_locks(app: &AppHandle, labels: Vec<String>) -> tauri::Result<()> {
         use objc::runtime::Object;
 
         let result = (|| -> tauri::Result<()> {
+            let state = app2.state::<AppState>();
+            if !lock_setup_is_current(&state.runtime.lock().unwrap(), generation) {
+                return Err(lock_setup_error("lock setup cancelled"));
+            }
+
             let bg: *mut Object = msg_send![class!(NSColor),
                 colorWithRed: 0.992_f64
                 green:        0.976_f64
@@ -746,7 +960,7 @@ fn macos_show_locks(app: &AppHandle, labels: Vec<String>) -> tauri::Result<()> {
                 // Space, so move the existing WKWebView into a native panel.
                 let frame: MacRect = msg_send![tauri_window, frame];
                 let content: *mut Object = msg_send![tauri_window, contentView];
-                let panel: *mut Object = msg_send![class!(NSPanel), alloc];
+                let panel: *mut Object = msg_send![macos_lock_panel_class(), alloc];
                 let panel: *mut Object = msg_send![panel, init];
                 if panel.is_null() {
                     return Err(tauri::Error::Io(std::io::Error::other(
@@ -804,11 +1018,6 @@ fn macos_show_locks(app: &AppHandle, labels: Vec<String>) -> tauri::Result<()> {
         let _ = tx.send(result);
     })?;
     rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)?
-}
-
-#[cfg(not(target_os = "macos"))]
-fn macos_show_locks(_app: &AppHandle, _labels: Vec<String>) -> tauri::Result<()> {
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1116,6 +1325,9 @@ fn sync_lock_windows(
     let label_generation = {
         let state = app.state::<AppState>();
         let mut runtime = state.runtime.lock().unwrap();
+        if !lock_setup_is_current(&runtime, lock_generation) {
+            return Err(lock_setup_error("lock setup cancelled"));
+        }
         reconcile_closing_lock_windows(&mut runtime, &live_labels);
         runtime.focus_lock_window = None;
         #[cfg(target_os = "windows")]
@@ -1143,6 +1355,9 @@ fn sync_lock_windows(
         {
             let state = app.state::<AppState>();
             let runtime = state.runtime.lock().unwrap();
+            if !lock_setup_is_current(&runtime, lock_generation) {
+                return Err(lock_setup_error("lock setup cancelled"));
+            }
             if runtime.closing_lock_windows.contains(&label) {
                 return Err(lock_setup_error(format!("waiting for {label} to be destroyed")));
             }
@@ -1150,7 +1365,7 @@ fn sync_lock_windows(
         let window = if let Some(window) = app.get_webview_window(&label) {
             window
         } else {
-            WebviewWindowBuilder::new(
+            let window = WebviewWindowBuilder::new(
                 app,
                 label.clone(),
                 WebviewUrl::App("index.html#lock".into()),
@@ -1165,7 +1380,22 @@ fn sync_lock_windows(
             .inner_size(1.0, 1.0)
             .position(0.0, 0.0)
             .build()
-            .map_err(|error| lock_setup_error(format!("failed to create {label}: {error}")))?
+            .map_err(|error| lock_setup_error(format!("failed to create {label}: {error}")))?;
+            #[cfg(target_os = "windows")]
+            window.with_webview(|webview| unsafe {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                use windows::core::Interface;
+
+                // WebView2 can process refresh shortcuts before the page sees them.
+                let result = webview.controller().CoreWebView2()
+                    .and_then(|webview| webview.Settings())
+                    .and_then(|settings| settings.cast::<ICoreWebView2Settings3>())
+                    .and_then(|settings| settings.SetAreBrowserAcceleratorKeysEnabled(false));
+                if let Err(error) = result {
+                    eprintln!("failed to disable lock window browser shortcuts: {error}");
+                }
+            })?;
+            window
         };
 
         // Correct with exact physical-pixel values: avoids 1-2px rounding errors
@@ -1252,7 +1482,7 @@ fn sync_lock_windows(
         let ready = {
             let state = app.state::<AppState>();
             let runtime = state.runtime.lock().unwrap();
-            if runtime.phase != Phase::Break || runtime.next_lock_generation != lock_generation {
+            if !lock_setup_is_current(&runtime, lock_generation) {
                 return Err(lock_setup_error("lock setup cancelled"));
             }
             labels.iter().all(|label| runtime.ready_lock_windows.contains(label))
@@ -1274,6 +1504,9 @@ fn sync_lock_windows(
     {
         let state = app.state::<AppState>();
         let mut runtime = state.runtime.lock().unwrap();
+        if !lock_setup_is_current(&runtime, lock_generation) {
+            return Err(lock_setup_error("lock setup cancelled"));
+        }
         runtime.focus_lock_window = focus_label.clone();
     }
 
@@ -1291,7 +1524,8 @@ fn sync_lock_windows(
 
     // On macOS: configure NSWindow level + show all windows in one main-thread
     // dispatch so no intermediate state is visible.
-    macos_show_locks(app, labels)?;
+    #[cfg(target_os = "macos")]
+    macos_show_locks(app, lock_generation, labels)?;
 
     // On Linux/X11 grab the keyboard after all lock windows are visible so
     // Alt+Tab and other WM shortcuts are intercepted before reaching the WM.
@@ -1303,40 +1537,36 @@ fn sync_lock_windows(
 }
 
 async fn refresh_online_quote(app: AppHandle) {
-    let should_fetch = {
-        let state = app.state::<AppState>();
+    let state = app.state::<AppState>();
+    let Ok(_refresh) = state.quote_refresh.try_lock() else { return };
+    {
         let persistent = state.persistent.lock().unwrap();
-        if !persistent.settings.enable_online_quote {
-            false
-        } else {
-            let cache_fresh = persistent
-                .quote_cache
-                .as_ref()
-                .and_then(|q| q.fetched_at.as_deref())
-                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                .map(|fetched| Local::now().signed_duration_since(fetched).num_hours() < 24)
-                .unwrap_or(false);
-            !cache_fresh
+        let cache_fresh = persistent
+            .quote_cache
+            .as_ref()
+            .filter(|quote| !quote.text.trim().is_empty())
+            .and_then(|quote| quote.fetched_at.as_deref())
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+            .is_some_and(|fetched| Local::now().signed_duration_since(fetched).num_hours() < 24);
+        if !persistent.settings.enable_online_quote || cache_fresh {
+            return;
         }
-    };
-
-    if !should_fetch {
-        return;
     }
 
-    let client = match Client::builder().timeout(Duration::from_secs(3)).build() {
-        Ok(client) => client,
-        Err(_) => return,
+    let Some(client) = state.quote_client.get_or_init(|| {
+        Client::builder().timeout(Duration::from_secs(3)).build().ok()
+    }) else {
+        return;
     };
 
     let response = match client.get(ONLINE_QUOTE_ENDPOINT).send().await {
-        Ok(response) => response,
-        Err(_) => return,
+        Ok(response) if response.status().is_success() => response,
+        _ => return,
     };
 
     let payload = match response.json::<HitokotoResponse>().await {
-        Ok(payload) => payload,
-        Err(_) => return,
+        Ok(payload) if !payload.hitokoto.trim().is_empty() => payload,
+        _ => return,
     };
 
     let quote = Quote {
@@ -1346,30 +1576,35 @@ async fn refresh_online_quote(app: AppHandle) {
         fetched_at: Some(Local::now().to_rfc3339()),
     };
 
-    let state = app.state::<AppState>();
     {
         let mut persistent = state.persistent.lock().unwrap();
+        if !persistent.settings.enable_online_quote {
+            return;
+        }
         persistent.quote_cache = Some(quote.clone());
         let _ = persist_state(&app, &persistent);
-    }
-    {
         let mut runtime = state.runtime.lock().unwrap();
         runtime.current_quote = quote;
     }
     emit_snapshot(&app);
 }
 
-fn begin_focus(app: &AppHandle, focus_minutes: u64, break_minutes: u64) -> tauri::Result<Snapshot> {
+fn begin_focus(app: &AppHandle, focus_minutes: u64, break_minutes: u64) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
     {
         let mut persistent = state.persistent.lock().unwrap();
+        let mut runtime = state.runtime.lock().unwrap();
+        if runtime.phase != Phase::Idle {
+            return Err("A focus or break session is already running".to_string());
+        }
         ensure_today_fresh(&mut persistent);
+        let previous_durations = (persistent.settings.focus_minutes, persistent.settings.break_minutes);
         persistent.settings.focus_minutes = focus_minutes.clamp(1, 180);
         persistent.settings.break_minutes = break_minutes.clamp(1, 60);
-        persist_state(app, &persistent)?;
-    }
-    {
-        let mut runtime = state.runtime.lock().unwrap();
+        if let Err(error) = persist_state(app, &persistent) {
+            (persistent.settings.focus_minutes, persistent.settings.break_minutes) = previous_durations;
+            return Err(error.to_string());
+        }
         start_focus_runtime(&mut runtime, focus_minutes);
     }
     emit_snapshot(app);
@@ -1389,24 +1624,38 @@ fn start_focus_runtime(runtime: &mut RuntimeState, focus_minutes: u64) {
     runtime.last_tick = Instant::now();
 }
 
-fn finish_break_runtime(runtime: &mut RuntimeState, settings: &Settings) -> bool {
-    if runtime.phase != Phase::Break {
+fn finish_break_runtime(runtime: &mut RuntimeState, settings: &Settings, early: bool) -> bool {
+    if runtime.phase != Phase::Break
+        || (early && settings.force_break)
+        || (!early && (runtime.lock_setup_pending || runtime.remaining_seconds != 0))
+    {
         return false;
     }
-    runtime.lock_setup_pending = false;
-    runtime.lock_setup_error = None;
-    runtime.next_lock_generation = runtime.next_lock_generation.wrapping_add(1);
-    runtime.focus_lock_window = None;
-
     if settings.auto_restart {
         start_focus_runtime(runtime, settings.focus_minutes);
     } else {
-        runtime.phase = Phase::Idle;
-        runtime.remaining_seconds = 0;
-        runtime.total_seconds = 0;
-        runtime.paused = false;
-        runtime.last_tick = Instant::now();
+        reset_to_idle(runtime);
     }
+    true
+}
+
+fn reset_to_idle(runtime: &mut RuntimeState) {
+    runtime.next_lock_generation = runtime.next_lock_generation.wrapping_add(1);
+    runtime.focus_lock_window = None;
+    runtime.phase = Phase::Idle;
+    runtime.lock_setup_pending = false;
+    runtime.lock_setup_error = None;
+    runtime.remaining_seconds = 0;
+    runtime.total_seconds = 0;
+    runtime.paused = false;
+    runtime.last_tick = Instant::now();
+}
+
+fn cancel_round_runtime(runtime: &mut RuntimeState, settings: &Settings) -> bool {
+    if runtime.phase == Phase::Idle || (runtime.phase == Phase::Break && settings.force_break) {
+        return false;
+    }
+    reset_to_idle(runtime);
     true
 }
 
@@ -1414,26 +1663,18 @@ fn transition_to_break(app: &AppHandle) {
     {
         let state = app.state::<AppState>();
         let mut persistent = state.persistent.lock().unwrap();
+        let mut runtime = state.runtime.lock().unwrap();
+        if runtime.phase != Phase::Focus || runtime.paused || runtime.remaining_seconds != 0 {
+            return;
+        }
         record_completed_cycle(&mut persistent);
         let _ = persist_state(app, &persistent);
-    }
-    {
-        let state = app.state::<AppState>();
-        let settings = {
-            let persistent = state.persistent.lock().unwrap();
-            persistent.settings.clone()
-        };
-        let quote = {
-            let persistent = state.persistent.lock().unwrap();
-            current_quote(&persistent)
-        };
-        let mut runtime = state.runtime.lock().unwrap();
         runtime.phase = Phase::Break;
-        runtime.remaining_seconds = settings.break_minutes * 60;
+        runtime.remaining_seconds = persistent.settings.break_minutes * 60;
         runtime.total_seconds = runtime.remaining_seconds;
         runtime.paused = false;
         runtime.last_tick = Instant::now();
-        runtime.current_quote = quote;
+        runtime.current_quote = current_quote(&persistent);
         runtime.lock_setup_pending = true;
         runtime.lock_setup_failures = 0;
         runtime.lock_setup_error = None;
@@ -1453,15 +1694,15 @@ fn complete_lock_setup_attempt(runtime: &mut RuntimeState, succeeded: bool) {
     }
 }
 
+fn lock_setup_is_current(runtime: &RuntimeState, generation: u64) -> bool {
+    runtime.phase == Phase::Break && runtime.lock_setup_pending && runtime.next_lock_generation == generation
+}
+
 #[tauri::command]
 fn lock_window_ready(window: tauri::WebviewWindow, generation: u64) {
     let state = window.state::<AppState>();
     let mut runtime = state.runtime.lock().unwrap();
-    if window.label().starts_with(LOCK_PREFIX)
-        && runtime.phase == Phase::Break
-        && runtime.lock_setup_pending
-        && runtime.next_lock_generation == generation
-    {
+    if window.label().starts_with(LOCK_PREFIX) && lock_setup_is_current(&runtime, generation) {
         runtime.ready_lock_windows.insert(window.label().to_string());
     }
 }
@@ -1480,7 +1721,7 @@ fn record_lock_failure(runtime: &mut RuntimeState, error: String) -> bool {
 }
 
 fn finish_lock_setup(runtime: &mut RuntimeState, generation: u64, result: Result<(), String>) -> Option<bool> {
-    if runtime.next_lock_generation != generation || runtime.phase != Phase::Break {
+    if !lock_setup_is_current(runtime, generation) {
         return None;
     }
     complete_lock_setup_attempt(runtime, result.is_ok());
@@ -1491,10 +1732,7 @@ fn finish_lock_setup(runtime: &mut RuntimeState, generation: u64, result: Result
 }
 
 fn defer_lock_setup_for_missing_displays(runtime: &mut RuntimeState, generation: u64, now: Instant) {
-    if runtime.phase != Phase::Break
-        || !runtime.lock_setup_pending
-        || runtime.next_lock_generation != generation
-    {
+    if !lock_setup_is_current(runtime, generation) {
         return;
     }
     // Display enumeration can be empty while the machine is asleep or displays
@@ -1584,17 +1822,12 @@ fn try_setup_break_lock(app: &AppHandle) {
     }
 }
 
-fn exit_break(app: &AppHandle) {
-    let settings = {
-        let state = app.state::<AppState>();
-        let persistent = state.persistent.lock().unwrap();
-        persistent.settings.clone()
-    };
-
+fn exit_break(app: &AppHandle, early: bool) {
     let transitioned = {
         let state = app.state::<AppState>();
+        let persistent = state.persistent.lock().unwrap();
         let mut runtime = state.runtime.lock().unwrap();
-        finish_break_runtime(&mut runtime, &settings)
+        finish_break_runtime(&mut runtime, &persistent.settings, early)
     };
     if !transitioned {
         return;
@@ -1604,19 +1837,15 @@ fn exit_break(app: &AppHandle) {
     emit_snapshot(app);
 }
 
-fn transition_to_idle(app: &AppHandle) {
-    {
+fn cancel_round(app: &AppHandle) {
+    let transitioned = {
         let state = app.state::<AppState>();
+        let persistent = state.persistent.lock().unwrap();
         let mut runtime = state.runtime.lock().unwrap();
-        runtime.next_lock_generation = runtime.next_lock_generation.wrapping_add(1);
-        runtime.focus_lock_window = None;
-        runtime.phase = Phase::Idle;
-        runtime.lock_setup_pending = false;
-        runtime.lock_setup_error = None;
-        runtime.remaining_seconds = 0;
-        runtime.total_seconds = 0;
-        runtime.paused = false;
-        runtime.last_tick = Instant::now();
+        cancel_round_runtime(&mut runtime, &persistent.settings)
+    };
+    if !transitioned {
+        return;
     }
     close_lock_windows(app);
     emit_snapshot(app);
@@ -1679,7 +1908,7 @@ fn tick_runtime(app: &AppHandle) {
         TimerAction::None => {}
         TimerAction::Emit => emit_snapshot(app),
         TimerAction::EnterBreak => transition_to_break(app),
-        TimerAction::ExitBreak => exit_break(app),
+        TimerAction::ExitBreak => exit_break(app, false),
         TimerAction::RetryBreakLock => {
             try_setup_break_lock(app);
             emit_snapshot(app);
@@ -1739,14 +1968,15 @@ fn show_main_window(app: &AppHandle) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run_media_command(program: &str, args: &[&str]) -> Result<(), String> {
+fn run_media_command(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new(program)
         .args(args)
+        .env("LC_ALL", "C")
         .output()
         .map_err(|err| format!("failed to run {program}: {err}"))?;
 
     if output.status.success() {
-        Ok(())
+        Ok(output.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if stderr.is_empty() {
@@ -1764,15 +1994,31 @@ fn platform_set_system_mute(muted: bool) -> Result<(), String> {
     } else {
         "set volume output muted false"
     };
-    run_media_command("osascript", &["-e", script])
+    run_media_command("osascript", &["-e", script]).map(|_| ())
 }
 
-fn set_system_mute_with(
-    muted: bool,
-    setter: impl FnOnce(bool) -> Result<(), String>,
-) -> Result<(), String> {
-    setter(muted)
+#[cfg(target_os = "macos")]
+fn platform_get_system_mute() -> Result<bool, String> {
+    let output = run_media_command("osascript", &["-e", "output muted of (get volume settings)"])?;
+    match String::from_utf8_lossy(&output).trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err("macOS did not report the output mute state".to_string()),
+    }
 }
+
+#[cfg(target_os = "windows")]
+fn platform_set_system_mute(muted: bool) -> Result<(), String> {
+    with_windows_audio_endpoint(|endpoint| unsafe { endpoint.SetMute(muted, std::ptr::null()) })
+}
+
+#[cfg(target_os = "windows")]
+fn platform_get_system_mute() -> Result<bool, String> {
+    with_windows_audio_endpoint(|endpoint| unsafe { endpoint.GetMute().map(|muted| muted.as_bool()) })
+}
+
+#[cfg(target_os = "windows")]
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 
 #[cfg(target_os = "windows")]
 struct WindowsComApartment {
@@ -1815,11 +2061,12 @@ impl Drop for WindowsComApartment {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_set_system_mute(muted: bool) -> Result<(), String> {
+fn with_windows_audio_endpoint<T>(
+    operation: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<T>,
+) -> Result<T, String> {
     use windows::Win32::{
         Media::Audio::{
-            eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
-            MMDeviceEnumerator,
+            eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
         },
         System::Com::{CoCreateInstance, CLSCTX_ALL},
     };
@@ -1836,9 +2083,8 @@ fn platform_set_system_mute(muted: bool) -> Result<(), String> {
         let endpoint: IAudioEndpointVolume = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|error| format!("failed to open Windows audio volume control: {error}"))?;
-        endpoint
-            .SetMute(muted, std::ptr::null())
-            .map_err(|error| format!("failed to set Windows audio mute state: {error}"))
+        operation(&endpoint)
+            .map_err(|error| format!("failed to access Windows audio mute state: {error}"))
     }
 }
 
@@ -1848,6 +2094,32 @@ fn platform_set_system_mute(muted: bool) -> Result<(), String> {
     let amixer_action = if muted { "mute" } else { "unmute" };
     run_media_command("pactl", &["set-sink-mute", "@DEFAULT_SINK@", value])
         .or_else(|_| run_media_command("amixer", &["-q", "set", "Master", amixer_action]))
+        .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_get_system_mute() -> Result<bool, String> {
+    if let Ok(output) = run_media_command("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]) {
+        match String::from_utf8_lossy(&output).trim() {
+            "Mute: yes" => return Ok(true),
+            "Mute: no" => return Ok(false),
+            _ => {}
+        }
+    }
+    let output = run_media_command("amixer", &["get", "Master"])?;
+    let status = String::from_utf8_lossy(&output);
+    if status.contains("[on]") {
+        Ok(false)
+    } else if status.contains("[off]") {
+        Ok(true)
+    } else {
+        Err("Linux audio mixer did not report the output mute state".to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn platform_get_system_mute() -> Result<bool, String> {
+    Err("system mute is not supported on this platform".to_string())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1871,7 +2143,7 @@ fn start_pomodoro(app: AppHandle, config: Option<StartConfig>) -> Result<Snapsho
         focus_minutes: settings.focus_minutes,
         break_minutes: settings.break_minutes,
     });
-    begin_focus(&app, cfg.focus_minutes, cfg.break_minutes).map_err(|err| err.to_string())
+    begin_focus(&app, cfg.focus_minutes, cfg.break_minutes)
 }
 
 #[tauri::command]
@@ -1903,8 +2175,30 @@ fn resume_pomodoro(app: AppHandle) -> Snapshot {
 
 #[tauri::command]
 fn cancel_pomodoro(app: AppHandle) -> Snapshot {
-    transition_to_idle(&app);
+    cancel_round(&app);
     build_snapshot(&app)
+}
+
+fn write_today_tasks(file: &Path, persistent: &mut PersistentState, slots: Vec<String>) -> tauri::Result<()> {
+    let previous_tasks = std::mem::replace(&mut persistent.today_tasks, slots);
+    let mut previous_statuses = [None, None, None];
+    for (index, text) in persistent.today_tasks.iter().enumerate() {
+        let status = &mut persistent.task_statuses[index];
+        if text.is_empty() && status != "none" {
+            previous_statuses[index] = Some(std::mem::replace(status, "none".to_string()));
+        }
+    }
+
+    let result = write_persistent_state(file, persistent);
+    if result.is_err() {
+        persistent.today_tasks = previous_tasks;
+        for (status, previous) in persistent.task_statuses.iter_mut().zip(previous_statuses) {
+            if let Some(previous) = previous {
+                *status = previous;
+            }
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -1916,34 +2210,45 @@ fn set_today_tasks(app: AppHandle, tasks: Vec<String>) -> Result<Vec<String>, St
     slots.resize(3, String::new());
 
     let state = app.state::<AppState>();
-    {
+    let saved = {
         let mut persistent = state.persistent.lock().unwrap();
         ensure_today_fresh(&mut persistent);
-        for (i, text) in slots.iter().enumerate() {
-            if text.is_empty() {
-                persistent.task_statuses[i] = "none".to_string();
-            }
-        }
-        persistent.today_tasks = slots.clone();
-        persist_state(&app, &persistent).map_err(|err| err.to_string())?;
-    }
+        let file = writable_state_file(&app).map_err(|error| error.to_string())?;
+        write_today_tasks(file, &mut persistent, slots).map_err(|error| error.to_string())?;
+        persistent.today_tasks.clone()
+    };
     emit_snapshot(&app);
-    Ok(slots)
+    Ok(saved)
+}
+
+fn write_task_status(
+    file: &Path,
+    persistent: &mut PersistentState,
+    index: usize,
+    status: String,
+) -> tauri::Result<()> {
+    let previous = std::mem::replace(&mut persistent.task_statuses[index], status);
+    let result = write_persistent_state(file, persistent);
+    if result.is_err() {
+        persistent.task_statuses[index] = previous;
+    }
+    result
 }
 
 #[tauri::command]
-fn set_task_status(app: AppHandle, index: usize, status: String) -> Snapshot {
+fn set_task_status(app: AppHandle, index: usize, status: String) -> Result<Snapshot, String> {
     if index < 3 && matches!(status.as_str(), "none" | "doing" | "done") {
         let state = app.state::<AppState>();
         let mut persistent = state.persistent.lock().unwrap();
         ensure_today_fresh(&mut persistent);
         if !persistent.today_tasks[index].is_empty() {
-            persistent.task_statuses[index] = status;
-            let _ = persist_state(&app, &persistent);
+            let file = writable_state_file(&app).map_err(|error| error.to_string())?;
+            write_task_status(file, &mut persistent, index, status)
+                .map_err(|error| error.to_string())?;
         }
     }
     emit_snapshot(&app);
-    build_snapshot(&app)
+    Ok(build_snapshot(&app))
 }
 
 #[tauri::command]
@@ -1953,50 +2258,106 @@ fn get_settings(app: AppHandle) -> Settings {
     persistent.settings.clone()
 }
 
+fn write_settings(
+    file: &Path,
+    persistent: &mut PersistentState,
+    settings: Settings,
+    launch_error: &mut Option<String>,
+    sync_launch_on_login: bool,
+    mut apply_launch: impl FnMut(bool) -> tauri::Result<()>,
+) -> Result<(), String> {
+    let launch_changed = persistent.settings.launch_on_login != settings.launch_on_login;
+    if launch_changed || sync_launch_on_login {
+        if let Err(error) = apply_launch(settings.launch_on_login) {
+            *launch_error = Some(error.to_string());
+            return Err(format!("Launch at login: {error}"));
+        }
+        *launch_error = None;
+    }
+
+    let previous = std::mem::replace(&mut persistent.settings, settings);
+    if let Err(error) = write_persistent_state(file, persistent) {
+        persistent.settings = previous;
+        if launch_changed {
+            if let Err(rollback_error) = apply_launch(persistent.settings.launch_on_login) {
+                *launch_error = Some(rollback_error.to_string());
+                return Err(format!("{error}. Failed to restore launch at login: {rollback_error}"));
+            }
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
-    let saved = {
+fn save_settings(app: AppHandle, mut settings: Settings, sync_launch_on_login: Option<bool>) -> Result<Settings, String> {
+    let file = writable_state_file(&app).map_err(|error| error.to_string())?;
+    let result = {
         let state = app.state::<AppState>();
         let mut persistent = state.persistent.lock().unwrap();
-        persistent.settings.focus_minutes = settings.focus_minutes.clamp(1, 180);
-        persistent.settings.break_minutes = settings.break_minutes.clamp(1, 60);
-        persistent.settings.enable_online_quote = settings.enable_online_quote;
-        persistent.settings.auto_restart = settings.auto_restart;
-        persistent.settings.launch_on_login = settings.launch_on_login;
-        persistent.settings.force_break = settings.force_break;
-        persistent.settings.language = settings.language.clone();
-        persist_state(&app, &persistent).map_err(|err| err.to_string())?;
-        persistent.settings.clone()
+        settings.focus_minutes = settings.focus_minutes.clamp(1, 180);
+        settings.break_minutes = settings.break_minutes.clamp(1, 60);
+        if settings.language.is_empty() {
+            settings.language.clone_from(&persistent.settings.language);
+        }
+        if sync_launch_on_login == Some(false) {
+            settings.launch_on_login = persistent.settings.launch_on_login;
+        }
+        let mut launch_error = state.launch_at_login_error.lock().unwrap();
+        write_settings(file, &mut persistent, settings, &mut launch_error, sync_launch_on_login.unwrap_or(false), |enable| {
+            apply_launch_at_login(&app, enable)
+        }).map(|()| persistent.settings.clone())
     };
-    apply_launch_at_login(saved.launch_on_login);
     emit_snapshot(&app);
-    Ok(saved)
+    result
+}
+
+#[tauri::command]
+fn set_language(app: AppHandle, language: String) -> Result<(), String> {
+    if !matches!(language.as_str(), "zh" | "en") {
+        return Err("Unsupported language".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut persistent = state.persistent.lock().unwrap();
+        let previous = std::mem::replace(&mut persistent.settings.language, language);
+        if let Err(error) = persist_state(&app, &persistent) {
+            persistent.settings.language = previous;
+            return Err(error.to_string());
+        }
+    }
+    emit_snapshot(&app);
+    Ok(())
 }
 
 #[tauri::command]
 fn exit_break_lock(app: AppHandle) -> Snapshot {
-    exit_break(&app);
+    exit_break(&app, true);
     build_snapshot(&app)
 }
 
-async fn run_system_mute_task_with(
-    muted: bool,
-    setter: impl FnOnce(bool) -> Result<(), String> + Send + 'static,
-) -> Result<impl Send, String> {
+async fn run_system_mute_task<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<(impl Send, T), String> {
     let operation = SYSTEM_MUTE_OPERATION.lock().await;
     let (operation, result) = tauri::async_runtime::spawn_blocking(move || {
-        let result = set_system_mute_with(muted, setter);
+        let result = task();
         (operation, result)
     })
     .await
     .map_err(|error| format!("system mute task failed: {error}"))?;
-    result?;
-    Ok(operation)
+    Ok((operation, result?))
+}
+
+#[tauri::command]
+async fn get_system_mute() -> Result<bool, String> {
+    let (_operation, muted) = run_system_mute_task(platform_get_system_mute).await?;
+    Ok(muted)
 }
 
 #[tauri::command]
 async fn set_system_mute(app: AppHandle, muted: bool) -> Result<(), String> {
-    let _operation = run_system_mute_task_with(muted, platform_set_system_mute).await?;
+    let (_operation, ()) = run_system_mute_task(move || platform_set_system_mute(muted)).await?;
     app.emit("system-mute://changed", muted)
         .map_err(|error| format!("failed to synchronize system mute state: {error}"))
 }
@@ -2007,13 +2368,21 @@ fn main() {
         .manage(AppState::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
-            let persistent = load_persistent_state(&app_handle);
+            let file = app.path().app_config_dir().map(|directory| directory.join("Focus Lock").join(STATE_FILE_NAME));
+            let (persistent, storage) = load_persistent_state(file);
+            let launch_error = if storage.warning.is_none() {
+                apply_launch_at_login(&app_handle, persistent.settings.launch_on_login)
+                    .err().map(|error| error.to_string())
+            } else {
+                None
+            };
+            app.manage(storage);
             let quote = current_quote(&persistent);
 
             {
                 let state = app_handle.state::<AppState>();
-                let mut persisted = state.persistent.lock().unwrap();
-                *persisted = persistent.clone();
+                *state.persistent.lock().unwrap() = persistent;
+                *state.launch_at_login_error.lock().unwrap() = launch_error;
                 let mut runtime = state.runtime.lock().unwrap();
                 runtime.current_quote = quote;
             }
@@ -2067,8 +2436,8 @@ fn main() {
                                     emit_snapshot(&tray_app);
                                 }
                             }
-                            "cancel" => transition_to_idle(&tray_app),
-                            "end_break" => exit_break(&tray_app),
+                            "cancel" => cancel_round(&tray_app),
+                            "end_break" => exit_break(&tray_app, true),
                             id if id.starts_with("task_") => {
                                 if let Ok(index) = id["task_".len()..].parse::<usize>() {
                                     let state = tray_app.state::<AppState>();
@@ -2080,8 +2449,11 @@ fn main() {
                                             "doing" => "done",
                                             _ => "none",
                                         };
-                                        persistent.task_statuses[index] = next.to_string();
-                                        let _ = persist_state(&tray_app, &persistent);
+                                        if let Err(error) = writable_state_file(&tray_app).map_err(tauri::Error::from)
+                                            .and_then(|file| write_task_status(file, &mut persistent, index, next.to_string()))
+                                        {
+                                            eprintln!("failed to save task status: {error}");
+                                        }
                                     }
                                     drop(persistent);
                                     emit_snapshot(&tray_app);
@@ -2092,10 +2464,7 @@ fn main() {
                                 show_main_window(&tray_app);
                                 let _ = tray_app.emit("open://about", ());
                             }
-                            "quit" => {
-                                close_lock_windows(&tray_app);
-                                std::process::exit(0);
-                            }
+                            "quit" => tray_app.exit(0),
                             _ => {}
                         }
                     })
@@ -2184,22 +2553,20 @@ fn main() {
             set_task_status,
             get_settings,
             save_settings,
+            set_language,
             exit_break_lock,
+            get_system_mute,
             set_system_mute,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build tauri application")
-        .run(|app, event| {
-            if let RunEvent::Ready = event {
-                let launch = {
-                    let state = app.state::<AppState>();
-                    let persistent = state.persistent.lock().unwrap();
-                    persistent.settings.launch_on_login
-                };
-                apply_launch_at_login(launch);
+        .run(|app, event| match event {
+            RunEvent::Ready => {
                 emit_snapshot(app);
                 macos_refresh_main_window(app, false);
             }
+            RunEvent::Exit => close_lock_windows(app),
+            _ => {}
         });
 }
 
@@ -2212,6 +2579,128 @@ mod tests {
     fn local_quotes_are_available() {
         assert!(local_quotes().len() >= 3);
         assert!(!local_quote_for_seed(1).text.is_empty());
+    }
+
+    #[test]
+    fn corrupt_state_is_reported_and_preserved_before_using_defaults() {
+        let dir = std::env::temp_dir().join(format!("focus-lock-corrupt-state-{}", std::process::id()));
+        let _cleanup = SetupCleanupGuard::new(|| { let _ = fs::remove_dir_all(&dir); });
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STATE_FILE_NAME);
+        let (_, missing) = load_persistent_state(Ok(path.clone()));
+        assert!(missing.warning.is_none());
+
+        let original = b"{ broken json";
+        fs::write(&path, original).unwrap();
+        let (state, storage) = load_persistent_state(Ok(path.clone()));
+        let backup = storage.warning.unwrap().backup_path.unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(!path.exists());
+        assert_eq!(state.settings.focus_minutes, 25);
+        write_persistent_state(&storage.file.unwrap(), &state).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (_, unreadable) = load_persistent_state(Ok(path.clone()));
+        assert!(unreadable.warning.unwrap().backup_path.is_none());
+        assert!(unreadable.file.is_err());
+        assert!(path.is_dir());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn launch_at_login_failures_preserve_settings_and_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("focus-lock-launch-error-{}", std::process::id()));
+        let _cleanup = SetupCleanupGuard::new(|| { let _ = fs::remove_dir_all(&dir); });
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(STATE_FILE_NAME);
+        let launch = dir.join("launch-entry");
+        let mut persistent = PersistentState::default();
+        write_persistent_state(&file, &persistent).unwrap();
+        let original = fs::read(&file).unwrap();
+        let mut launch_error = None;
+        let settings = Settings { launch_on_login: true, focus_minutes: 42, ..Settings::default() };
+        let apply = |enable: bool| update_launch_file(&launch, enable.then_some("registered"));
+
+        update_launch_file(&launch, None).unwrap();
+        fs::create_dir(&launch).unwrap();
+        assert!(update_launch_file(&launch, None).is_err());
+        assert!(write_settings(&file, &mut persistent, settings.clone(), &mut launch_error, true, apply).is_err());
+        assert!(launch_error.as_ref().unwrap().contains("launch-entry"));
+        assert!(!persistent.settings.launch_on_login);
+        assert_eq!(fs::read(&file).unwrap(), original);
+
+        fs::remove_dir(&launch).unwrap();
+        let blocker = file.with_added_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir(&blocker).unwrap();
+        assert!(write_settings(&file, &mut persistent, settings.clone(), &mut launch_error, true, apply).is_err());
+        assert!(!persistent.settings.launch_on_login);
+        assert!(!launch.exists());
+        assert_eq!(fs::read(&file).unwrap(), original);
+
+        fs::remove_dir(&blocker).unwrap();
+        write_settings(&file, &mut persistent, settings, &mut launch_error, true, apply).unwrap();
+        let (saved, storage) = load_persistent_state(Ok(file));
+        assert!(saved.settings.launch_on_login);
+        assert_eq!(saved.settings.focus_minutes, 42);
+        assert!(storage.warning.is_none());
+        assert_eq!(fs::read_to_string(launch).unwrap(), "registered");
+        assert!(launch_error.is_none());
+    }
+
+    #[test]
+    fn atomic_persist_preserves_saved_state_when_temp_write_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "focus-lock-state-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _cleanup = SetupCleanupGuard::new(|| { let _ = fs::remove_dir_all(&dir); });
+        let path = dir.join(STATE_FILE_NAME);
+        let blocker = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let mut state = PersistentState::default();
+        state.today_tasks[0] = "Saved task".to_string();
+        state.task_statuses[0] = "done".to_string();
+        write_persistent_state(&path, &state).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        fs::create_dir(&blocker).unwrap();
+        state.settings.focus_minutes = 42;
+        assert!(write_persistent_state(&path, &state).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let edits = vec![String::new(), "New task".to_string(), String::new()];
+        assert!(write_today_tasks(&path, &mut state, edits.clone()).is_err());
+        assert_eq!(state.today_tasks, ["Saved task", "", ""]);
+        assert_eq!(state.task_statuses, ["done", "none", "none"]);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(write_task_status(&path, &mut state, 0, "none".to_string()).is_err());
+        assert_eq!(state.task_statuses[0], "done");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_dir(&blocker).unwrap();
+        write_today_tasks(&path, &mut state, edits).unwrap();
+        let saved: PersistentState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.settings.focus_minutes, 42);
+        assert_eq!(saved.today_tasks, ["", "New task", ""]);
+        assert_eq!(saved.task_statuses, ["none", "none", "none"]);
+        assert!(!blocker.exists());
+    }
+
+    #[test]
+    fn blank_cached_quote_uses_local_copy() {
+        let persistent = PersistentState {
+            quote_cache: Some(Quote {
+                text: " \n ".to_string(),
+                author: None,
+                source: "online".to_string(),
+                fetched_at: Some(Local::now().to_rfc3339()),
+            }),
+            ..PersistentState::default()
+        };
+        let quote = current_quote(&persistent);
+        assert_eq!(quote.source, "local");
+        assert!(!quote.text.trim().is_empty());
     }
 
     #[test]
@@ -2313,7 +2802,7 @@ mod tests {
         assert!(!runtime.lock_setup_pending);
         let ready_at = runtime.last_tick;
         assert_eq!(advance_runtime(&mut runtime, ready_at + Duration::from_secs(300)), TimerAction::ExitBreak);
-        assert!(finish_break_runtime(&mut runtime, &Settings { auto_restart: true, ..Settings::default() }));
+        assert!(finish_break_runtime(&mut runtime, &Settings { auto_restart: true, ..Settings::default() }, false));
         assert_eq!(runtime.phase, Phase::Focus);
     }
 
@@ -2414,10 +2903,37 @@ mod tests {
         assert_eq!(runtime.remaining_seconds, 299);
         assert_eq!(advance_runtime(&mut runtime, ready_at + Duration::from_secs(300)), TimerAction::ExitBreak);
         let settings = Settings { auto_restart: true, ..Settings::default() };
-        assert!(finish_break_runtime(&mut runtime, &settings));
+        assert!(finish_break_runtime(&mut runtime, &settings, false));
         assert_eq!(runtime.phase, Phase::Focus);
         let focus_started = runtime.last_tick;
         assert_eq!(advance_runtime(&mut runtime, focus_started + Duration::from_secs(25 * 60)), TimerAction::EnterBreak);
+    }
+
+    #[test]
+    fn forced_break_rejects_manual_exit_and_cancel_even_during_setup() {
+        let settings = Settings { auto_restart: true, ..Settings::default() };
+        let mut runtime = RuntimeState {
+            phase: Phase::Break,
+            remaining_seconds: 300,
+            lock_setup_pending: true,
+            next_lock_generation: 7,
+            ..RuntimeState::default()
+        };
+        for pending in [true, false] {
+            runtime.lock_setup_pending = pending;
+            assert!(!finish_break_runtime(&mut runtime, &settings, true));
+            assert!(!cancel_round_runtime(&mut runtime, &settings));
+            assert_eq!(runtime.phase, Phase::Break);
+            assert_eq!(runtime.remaining_seconds, 300);
+            assert_eq!(runtime.next_lock_generation, 7);
+        }
+
+        let end = runtime.last_tick + Duration::from_secs(300);
+        assert_eq!(advance_runtime(&mut runtime, end), TimerAction::ExitBreak);
+        assert!(finish_break_runtime(&mut runtime, &settings, false));
+        assert_eq!(runtime.phase, Phase::Focus);
+        assert!(cancel_round_runtime(&mut runtime, &settings));
+        assert_eq!(runtime.phase, Phase::Idle);
     }
 
     #[test]
@@ -2428,8 +2944,8 @@ mod tests {
                 lock_setup_pending: true,
                 ..RuntimeState::default()
             };
-            let settings = Settings { auto_restart, ..Settings::default() };
-            assert!(finish_break_runtime(&mut runtime, &settings));
+            let settings = Settings { auto_restart, force_break: false, ..Settings::default() };
+            assert!(finish_break_runtime(&mut runtime, &settings, true));
             // A late setup result cannot reactivate a cancelled retry.
             complete_lock_setup_attempt(&mut runtime, false);
             assert!(!runtime.lock_setup_pending);
@@ -2481,7 +2997,7 @@ mod tests {
             let expected_cycles = u32::from(midnight_phase == Phase::Focus);
             let break_end = runtime.last_tick + Duration::from_secs(runtime.remaining_seconds);
             assert_eq!(advance_runtime(&mut runtime, break_end), TimerAction::ExitBreak);
-            assert!(finish_break_runtime(&mut runtime, &persistent.settings));
+            assert!(finish_break_runtime(&mut runtime, &persistent.settings, false));
             assert_eq!(runtime.phase, Phase::Focus);
             assert_eq!(runtime.remaining_seconds, 42 * 60);
             assert!(!runtime.paused);
@@ -2492,7 +3008,7 @@ mod tests {
             record_completed_cycle_for_date(&mut persistent, "2001-01-02");
             runtime.phase = Phase::Break;
             runtime.remaining_seconds = 0;
-            assert!(finish_break_runtime(&mut runtime, &persistent.settings));
+            assert!(finish_break_runtime(&mut runtime, &persistent.settings, false));
             assert_eq!(runtime.phase, Phase::Focus);
             assert_eq!(runtime.remaining_seconds, 42 * 60);
             assert_eq!(persistent.completed_cycles, expected_cycles + 1);
@@ -2513,7 +3029,7 @@ mod tests {
             ..Settings::default()
         };
 
-        assert!(finish_break_runtime(&mut runtime, &settings));
+        assert!(finish_break_runtime(&mut runtime, &settings, false));
         assert_eq!(runtime.phase, Phase::Focus);
         assert_eq!(runtime.remaining_seconds, 42 * 60);
         assert_eq!(runtime.total_seconds, 42 * 60);
@@ -2529,7 +3045,7 @@ mod tests {
             ..RuntimeState::default()
         };
 
-        assert!(finish_break_runtime(&mut runtime, &Settings::default()));
+        assert!(finish_break_runtime(&mut runtime, &Settings::default(), false));
         assert_eq!(runtime.phase, Phase::Idle);
         assert_eq!(runtime.remaining_seconds, 0);
         assert_eq!(runtime.total_seconds, 0);
@@ -2549,7 +3065,7 @@ mod tests {
             ..Settings::default()
         };
 
-        assert!(!finish_break_runtime(&mut runtime, &settings));
+        assert!(!finish_break_runtime(&mut runtime, &settings, false));
         assert_eq!(runtime.phase, Phase::Focus);
         assert_eq!(runtime.remaining_seconds, 1200);
         assert_eq!(runtime.total_seconds, 1500);
@@ -2727,25 +3243,11 @@ mod tests {
     }
 
     #[test]
-    fn mute_backend_receives_requested_state() {
-        let calls = std::cell::RefCell::new(Vec::new());
-        set_system_mute_with(true, |muted| {
-            calls.borrow_mut().push(muted);
-            Ok(())
-        })
-        .unwrap();
-        set_system_mute_with(false, |muted| {
-            calls.borrow_mut().push(muted);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(*calls.borrow(), vec![true, false]);
-    }
-
-    #[test]
     fn mute_backend_error_is_preserved() {
-        let error = set_system_mute_with(true, |_| Err("audio endpoint unavailable".to_string()))
-            .unwrap_err();
+        let result = tauri::async_runtime::block_on(run_system_mute_task(|| {
+            Err::<(), _>("audio endpoint unavailable".to_string())
+        }));
+        let error = result.err().unwrap();
         assert_eq!(error, "audio endpoint unavailable");
     }
 
@@ -2755,12 +3257,13 @@ mod tests {
         let backend_thread = std::sync::Arc::new(Mutex::new(None));
         let observed_thread = backend_thread.clone();
 
-        let _operation = tauri::async_runtime::block_on(run_system_mute_task_with(true, move |_| {
+        let (_operation, muted) = tauri::async_runtime::block_on(run_system_mute_task(move || {
             *observed_thread.lock().unwrap() = Some(std::thread::current().id());
-            Ok(())
+            Ok(true)
         }))
         .unwrap();
 
+        assert!(muted);
         assert_ne!(*backend_thread.lock().unwrap(), Some(caller_thread));
     }
 }
