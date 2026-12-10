@@ -65,6 +65,11 @@ jobs:
 
       - run: npm ci
 
+      - name: Run tests
+        run: |
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+
       - name: Build
         uses: tauri-apps/tauri-action@v0
         env:

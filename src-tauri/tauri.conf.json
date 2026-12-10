@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FocusLock",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "identifier": "com.acdiost.focuslock",
   "build": {
     "beforeBuildCommand": "",
@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:"
     }
   },
   "bundle": {
@@ -73,7 +73,7 @@
   },
   "plugins": {
     "shell": {
-      "open": true
+      "open": "https://github\\.com/acdiost/focus-lock/?"
     }
   }
 }

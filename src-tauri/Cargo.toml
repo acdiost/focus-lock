@@ -1,6 +1,6 @@
 [package]
 name = "focus-lock"
-version = "2.2.2"
+version = "2.3.0"
 description = "Pomodoro timer with multi-display break lock for macOS, Windows, and Linux"
 authors = ["Acdiost"]
 license = ""
@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
-objc = "0.2"
+objc2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.38"

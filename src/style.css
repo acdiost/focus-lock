@@ -138,6 +138,10 @@ input[type="checkbox"] {
   overflow-wrap: anywhere;
 }
 
+.action-error {
+  cursor: pointer;
+}
+
 /* ── App Header ────────────────────────────────────── */
 
 .app-header {
@@ -315,6 +319,7 @@ input[type="checkbox"] {
   font-size: 0.88rem;
   color: var(--text-2);
   line-height: 1.65;
+  white-space: pre-line;
   margin-bottom: 0;
 }
 

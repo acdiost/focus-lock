@@ -48,8 +48,9 @@ const STRINGS = {
     saveTasksBtn: "保存事项",
     quoteLabel: "当前一言",
     closeSettings: "关闭设置",
+    closeAbout: "关闭关于",
     aboutVersionPrefix: "版本",
-    aboutDesc: "番茄时钟 + 休息强制锁定<br>工作时专注，休息时强制离开屏幕。",
+    aboutDesc: "番茄时钟 + 休息强制锁定\n工作时专注，休息时强制离开屏幕。",
     aboutGithub: "在 GitHub 上查看源码",
     lockTag: "放松时间",
     lockStatus: "离开桌面。喝水，站起来，等休息结束。",
@@ -108,9 +109,10 @@ const STRINGS = {
     saveTasksBtn: "Save Tasks",
     quoteLabel: "Quote",
     closeSettings: "Close settings",
+    closeAbout: "Close about",
     aboutVersionPrefix: "Version",
     aboutDesc:
-      "Pomodoro timer + forced break lock<br>Stay focused at work, step away during breaks.",
+      "Pomodoro timer + forced break lock\nStay focused at work, step away during breaks.",
     aboutGithub: "View source on GitHub",
     lockTag: "Break Time",
     lockStatus: "Step away. Drink water, stand up, wait for the break to end.",
@@ -161,6 +163,7 @@ let preferencesRevision = 0;
 let tasksDirty = false;
 let settingsSavedBeforeClose = false;
 let muteRevision = 0;
+let lastRenderedLockTasksKey = "";
 
 // ── Elements ───────────────────────────────────────────────────────────────────
 
@@ -174,6 +177,7 @@ const els = {
   settingsError: document.querySelector("#settings-error"),
   stateLoadWarning: document.querySelector("#state-load-warning"),
   launchAtLoginError: document.querySelector("#launch-at-login-error"),
+  actionError: document.querySelector("#action-error"),
   phasePill: document.querySelector("#phase-pill"),
   cycleText: document.querySelector("#cycle-text"),
   countdown: document.querySelector("#countdown"),
@@ -214,9 +218,42 @@ const LOCK_THEME_KEY = "focus-lock-lock-theme";
 
 // ── i18n helpers ───────────────────────────────────────────────────────────────
 
-function effectiveLang(settings) {
-  if (settings?.language === "en" || settings?.language === "zh") return settings.language;
+function effectiveLang(snapshot) {
+  const configured = snapshot?.settings?.language;
+  if (configured === "en" || configured === "zh") return configured;
+  if (snapshot?.effectiveLanguage === "en" || snapshot?.effectiveLanguage === "zh") {
+    return snapshot.effectiveLanguage;
+  }
   return navigator.language.startsWith("zh") ? "zh" : "en";
+}
+
+function localeTag(lang = state.lang) {
+  return lang === "en" ? "en-US" : "zh-CN";
+}
+
+function updateLockClock() {
+  if (!isLockView || !els.lockTime || !els.lockDate) return;
+  const now = new Date();
+  const locale = localeTag();
+  els.lockTime.textContent = now.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  els.lockDate.textContent = now.toLocaleDateString(locale, {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "long",
+  });
+}
+
+function showActionError(message) {
+  if (!els.actionError) return;
+  els.actionError.textContent = message;
+  els.actionError.hidden = false;
+}
+
+function clearActionError() {
+  if (!els.actionError) return;
+  els.actionError.textContent = "";
+  els.actionError.hidden = true;
 }
 
 function setLang(lang) {
@@ -224,16 +261,13 @@ function setLang(lang) {
   T = STRINGS[lang] || STRINGS.zh;
   document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
   applyI18n();
+  if (isLockView) updateLockClock();
 }
 
 function applyI18n() {
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const val = T[el.dataset.i18n];
     if (val !== undefined) el.textContent = val;
-  });
-  document.querySelectorAll("[data-i18n-html]").forEach((el) => {
-    const val = T[el.dataset.i18nHtml];
-    if (val !== undefined) el.innerHTML = val;
   });
   document.querySelectorAll("[data-i18n-title]").forEach((el) => {
     const val = T[el.dataset.i18nTitle];
@@ -399,23 +433,28 @@ function renderMain(snapshot) {
 }
 
 function renderLock(snapshot) {
+  if (snapshot.phase !== "break") return;
   const reminders = reminderPool();
   els.lockCountdown.textContent = formatDuration(snapshot.remainingSeconds);
   els.lockStatus.textContent = snapshot.lockSetupPending ? T.statusLockPending : T.lockStatus;
   els.lockQuote.textContent = quoteCopy(snapshot.quote);
-  els.lockTasks.innerHTML = "";
   const rawTasks = snapshot.todayTasks || [];
   const rawStatuses = snapshot.taskStatuses || [];
   const filled = rawTasks
     .map((text, i) => ({ text, status: rawStatuses[i] ?? "none" }))
     .filter((t) => t.text.trim());
   const items = filled.length ? filled : [{ text: T.lockFallbackTask, status: "none" }];
-  items.forEach(({ text, status }) => {
-    const li = document.createElement("li");
-    li.textContent = text;
-    li.dataset.status = status;
-    els.lockTasks.appendChild(li);
-  });
+  const tasksKey = JSON.stringify([state.lang, items]);
+  if (tasksKey !== lastRenderedLockTasksKey) {
+    lastRenderedLockTasksKey = tasksKey;
+    els.lockTasks.innerHTML = "";
+    items.forEach(({ text, status }) => {
+      const li = document.createElement("li");
+      li.textContent = text;
+      li.dataset.status = status;
+      els.lockTasks.appendChild(li);
+    });
+  }
   els.lockReminder.textContent = reminders[state.reminderIndex % reminders.length];
   els.endBreakBtn.hidden = snapshot.settings.forceBreak !== false;
 }
@@ -452,7 +491,7 @@ function render(snapshot) {
     tasksDirty = false;
   }
   state.snapshot = snapshot;
-  const lang = effectiveLang(snapshot.settings);
+  const lang = effectiveLang(snapshot);
   if (state.lang !== lang) setLang(lang);
   renderContent(snapshot);
 }
@@ -465,7 +504,9 @@ async function loadSnapshot() {
 }
 
 async function saveSettings({ durationRevisionAtStart, preferencesRevisionAtStart } = {}) {
+  if (!state.snapshot) return false;
   els.settingsError.hidden = true;
+  clearActionError();
   try {
     const settings = {
       ...readTimerDurations(),
@@ -483,7 +524,7 @@ async function saveSettings({ durationRevisionAtStart, preferencesRevisionAtStar
       els.settingsError.textContent = T.errSaveSettings(err);
       els.settingsError.hidden = false;
     } else {
-      els.statusText.textContent = T.errSaveSettings(err);
+      showActionError(T.errSaveSettings(err));
     }
     return false;
   }
@@ -512,6 +553,7 @@ async function persistTimerDurations() {
 }
 
 async function saveTasks() {
+  clearActionError();
   try {
     const tasks = els.taskInputs.map((input) => input.value.trim());
     await invoke("set_today_tasks", { tasks });
@@ -519,7 +561,7 @@ async function saveTasks() {
       tasksDirty = false;
     }
   } catch (err) {
-    els.statusText.textContent = T.errSaveTasks(err);
+    showActionError(T.errSaveTasks(err));
   }
 }
 
@@ -527,13 +569,16 @@ async function saveTasks() {
 
 function bindEvents() {
   if (!isLockView) {
+    els.actionError.addEventListener("click", clearActionError);
+
     els.langBtn.addEventListener("click", async () => {
       const newLang = state.lang === "zh" ? "en" : "zh";
       els.langBtn.disabled = true;
+      clearActionError();
       try {
         await invoke("set_language", { language: newLang });
       } catch (err) {
-        els.statusText.textContent = T.errSaveSettings(err);
+        showActionError(T.errSaveSettings(err));
       } finally {
         els.langBtn.disabled = false;
       }
@@ -564,21 +609,27 @@ function bindEvents() {
     );
 
     els.startBtn.addEventListener("click", async () => {
+      clearActionError();
+      const revisionAtStart = durationRevision;
       try {
         await invoke("start_pomodoro", { config: readTimerDurations() });
+        if (revisionAtStart === durationRevision) durationDirty = false;
       } catch (err) {
-        els.statusText.textContent = T.errStart(err);
+        showActionError(T.errStart(err));
       }
     });
 
     els.pauseBtn.addEventListener("click", async () => {
-      try { await invoke("pause_pomodoro"); } catch (err) { els.statusText.textContent = T.errOp(err); }
+      clearActionError();
+      try { await invoke("pause_pomodoro"); } catch (err) { showActionError(T.errOp(err)); }
     });
     els.resumeBtn.addEventListener("click", async () => {
-      try { await invoke("resume_pomodoro"); } catch (err) { els.statusText.textContent = T.errOp(err); }
+      clearActionError();
+      try { await invoke("resume_pomodoro"); } catch (err) { showActionError(T.errOp(err)); }
     });
     els.cancelBtn.addEventListener("click", async () => {
-      try { await invoke("cancel_pomodoro"); } catch (err) { els.statusText.textContent = T.errOp(err); }
+      clearActionError();
+      try { await invoke("cancel_pomodoro"); } catch (err) { showActionError(T.errOp(err)); }
     });
     els.saveSettingsBtn.addEventListener("click", async () => {
       els.saveSettingsBtn.disabled = true;
@@ -598,10 +649,11 @@ function bindEvents() {
     els.statusBtns.forEach((btn, i) => {
       btn.addEventListener("click", async () => {
         const next = STATUS_CYCLE[btn.dataset.status ?? "none"] ?? "none";
+        clearActionError();
         try {
           await invoke("set_task_status", { index: i, status: next });
         } catch (err) {
-          els.statusText.textContent = T.errOp(err);
+          showActionError(T.errOp(err));
         }
       });
     });
@@ -628,7 +680,7 @@ function bindEvents() {
     });
     document.getElementById("about-btn").addEventListener("click", () => {
       if (els.settingsDialog.open) els.settingsDialog.close();
-      dialog.showModal();
+      if (!dialog.open) dialog.showModal();
     });
     document.getElementById("about-close").addEventListener("click", () => dialog.close());
     document.getElementById("about-github").addEventListener("click", () =>
@@ -704,16 +756,14 @@ async function init() {
   bindEvents();
   await loadSnapshot();
   if (isLockView) {
-    const updateClock = () => {
-      const now = new Date();
-      els.lockTime.textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      els.lockDate.textContent = now.toLocaleDateString([], { year: "numeric", month: "long", day: "numeric", weekday: "long" });
-    };
-    updateClock();
-    setInterval(updateClock, 1000);
+    updateLockClock();
+    setInterval(() => {
+      if (state.snapshot?.phase !== "break") return;
+      updateLockClock();
+    }, 1000);
 
     state.reminderTimer = setInterval(() => {
-      if (!state.snapshot) return;
+      if (state.snapshot?.phase !== "break") return;
       state.reminderIndex += 1;
       const reminders = reminderPool();
       els.lockReminder.textContent = reminders[state.reminderIndex % reminders.length];
@@ -727,6 +777,7 @@ async function init() {
       probePending = true;
       try {
         await loadSnapshot();
+        updateLockClock();
         await invoke("lock_window_ready", { generation });
         acknowledgedGeneration = generation;
         void syncSystemMute();
@@ -739,7 +790,9 @@ async function init() {
   }
   if (!isLockView) {
     await listen("open://about", () => {
-      document.getElementById("about-dialog").showModal();
+      if (els.settingsDialog.open) els.settingsDialog.close();
+      const aboutDialog = document.getElementById("about-dialog");
+      if (!aboutDialog.open) aboutDialog.showModal();
     });
   }
 }
@@ -747,6 +800,6 @@ async function init() {
 init().catch((error) => {
   console.error(error);
   if (!isLockView) {
-    els.statusText.textContent = T.errInit(error);
+    showActionError(T.errInit(error));
   }
 });

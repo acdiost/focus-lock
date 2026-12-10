@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Capability for all windows","local":true,"windows":["*"],"permissions":["core:default","shell:allow-open"]}}
+{"default":{"identifier":"default","description":"Default core capability for all windows","local":true,"windows":["*"],"permissions":["core:default"]},"main-shell-open":{"identifier":"main-shell-open","description":"Allow the main window to open the project repository link","local":true,"windows":["main"],"permissions":["shell:allow-open"]}}

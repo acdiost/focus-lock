@@ -66,3 +66,36 @@ test("quote formatting handles missing and whitespace-only data", () => {
   assert.equal(formatQuote({ text: "Stay focused.", author: "" }, "Fallback"), '"Stay focused."');
   assert.equal(formatQuote({ text: null }, "Fallback"), "Fallback");
 });
+
+test("security configuration enforces CSP, scoped shell open, and avoids i18n innerHTML", async () => {
+  const [html, app, configText, defaultCapText, mainCapText] = await Promise.all([
+    readFile(projectFile("src/index.html"), "utf8"),
+    readFile(projectFile("src/app.js"), "utf8"),
+    readFile(projectFile("src-tauri/tauri.conf.json"), "utf8"),
+    readFile(projectFile("src-tauri/capabilities/default.json"), "utf8"),
+    readFile(projectFile("src-tauri/capabilities/main.json"), "utf8"),
+  ]);
+  const config = JSON.parse(configText);
+  const defaultCap = JSON.parse(defaultCapText);
+  const mainCap = JSON.parse(mainCapText);
+
+  assert.equal(typeof config.app.security.csp, "string");
+  assert.match(config.app.security.csp, /default-src 'self'/);
+  assert.equal(typeof config.plugins.shell.open, "string");
+  assert.match(config.plugins.shell.open, /github/);
+  assert.ok(!defaultCap.permissions.includes("shell:allow-open"));
+  assert.deepEqual(mainCap.windows, ["main"]);
+  assert.ok(mainCap.permissions.includes("shell:allow-open"));
+
+  assert.doesNotMatch(html, /data-i18n-html/);
+  assert.doesNotMatch(app, /el\.innerHTML\s*=/);
+  assert.match(html, /id="action-error"/);
+  assert.match(html, /id="about-close"[^>]*aria-label=/);
+  assert.doesNotMatch(html, /版本 0\.1\.0/);
+  assert.match(app, /if \(!aboutDialog\.open\) aboutDialog\.showModal\(\)/);
+  assert.match(app, /if \(!state\.snapshot\) return false/);
+  assert.match(app, /if \(snapshot\.phase !== "break"\) return/);
+  assert.match(app, /lastRenderedLockTasksKey/);
+  assert.match(app, /toLocaleDateString\(locale/);
+  assert.match(app, /snapshot\?\.effectiveLanguage/);
+});

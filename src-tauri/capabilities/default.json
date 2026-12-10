@@ -1,9 +1,8 @@
 {
   "identifier": "default",
-  "description": "Capability for all windows",
+  "description": "Default core capability for all windows",
   "windows": ["*"],
   "permissions": [
-    "core:default",
-    "shell:allow-open"
+    "core:default"
   ]
 }

@@ -1,0 +1,8 @@
+{
+  "identifier": "main-shell-open",
+  "description": "Allow the main window to open the project repository link",
+  "windows": ["main"],
+  "permissions": [
+    "shell:allow-open"
+  ]
+}
